@@ -49,6 +49,20 @@ describe("/deadlines sourcing safety", () => {
     expect(html).toMatch(/before (you )?fil/i);
   });
 
+  it("links the Board of Review label to the official dates-and-deadlines page", () => {
+    const html = renderPage();
+    const anchors = [...html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/g)].map((m) => ({
+      href: /\shref="([^"]*)"/.exec(m[1])?.[1],
+      text: m[2].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim(),
+    }));
+    const boardAnchors = anchors.filter((a) => /Board of Review/i.test(a.text));
+    expect(boardAnchors.length).toBeGreaterThan(0);
+    for (const a of boardAnchors) {
+      expect(a.href).toBe("https://www.cookcountyboardofreview.com/dates-and-deadlines");
+    }
+    expect(html).not.toContain("appeal-calendar");
+  });
+
   it("links to the official Cook County Assessor calendar", () => {
     const html = renderPage();
     expect(html).toContain(ASSESSOR_CALENDAR_URL);
