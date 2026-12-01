@@ -42,6 +42,8 @@ function sourceUrlFor(stage: DeadlineStage, fallback: string): string {
   return SNAPSHOT.sources?.[stage]?.sourceUrl ?? fallback;
 }
 
+export const BOARD_OF_REVIEW_DEADLINES_URL = "https://www.cookcountyboardofreview.com/dates-and-deadlines";
+
 export const OFFICIAL_DEADLINE_SOURCES: readonly OfficialSource[] = [
   {
     label: "Cook County Assessor — Assessment & Appeal Calendar",
@@ -50,7 +52,7 @@ export const OFFICIAL_DEADLINE_SOURCES: readonly OfficialSource[] = [
   },
   {
     label: "Cook County Board of Review — Appeals",
-    href: "https://www.cookcountyboardofreview.com/dates-and-deadlines",
+    href: BOARD_OF_REVIEW_DEADLINES_URL,
     note: "The second-level appeal window, which opens separately from the Assessor's and has its own deadline per township.",
   },
   {
