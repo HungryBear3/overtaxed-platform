@@ -43,6 +43,88 @@ HARD_COPY_PATTERNS = {
 }
 
 
+from html.parser import HTMLParser
+from urllib.parse import urlsplit
+
+APPROVED_BOARD_DEADLINES_URL = "https://www.cookcountyboardofreview.com/dates-and-deadlines"
+APPROVED_ASSESSOR_CALENDAR_URL = "https://www.cookcountyassessoril.gov/assessment-calendar-and-deadlines"
+OLD_BOARD_HREF_MARKER = "cookcountyboardofreview.com/appeal-calendar"
+OFFICIAL_SOURCE_TIMEOUT_SECONDS = 20
+
+
+class _DeadlineSourceLinkParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.source_hrefs: list[str] = []
+        self.all_hrefs: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "a":
+            return
+        attr_map = {k: (v or "") for k, v in attrs}
+        href = attr_map.get("href", "").strip()
+        if href:
+            self.all_hrefs.append(href)
+        if "ot-deadline-source-link" in attr_map.get("class", "").split():
+            self.source_hrefs.append(href)
+
+
+def _same_official_target(expected: str, final: str) -> bool:
+    exp, got = urlsplit(expected), urlsplit(final)
+    return (
+        got.scheme == "https"
+        and got.netloc.lower() == exp.netloc.lower()
+        and (got.path.rstrip("/") or "/") == (exp.path.rstrip("/") or "/")
+    )
+
+
+def _check_official_source_url(url: str) -> bool:
+    # Only ever called with the fixed approved constants, never with hrefs parsed from page HTML.
+    req = urllib.request.Request(url, headers={"User-Agent": UA}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=OFFICIAL_SOURCE_TIMEOUT_SECONDS) as r:
+            code = r.getcode()
+            final = r.geturl()
+    except urllib.error.HTTPError as e:
+        print(f"OFFICIAL_SOURCE {url} HTTP {e.code} FAIL")
+        return False
+    except Exception as e:  # noqa: BLE001 - diagnostic script
+        print(f"OFFICIAL_SOURCE {url} FETCH_ERROR {e!r} FAIL")
+        return False
+    ok = code == 200 and _same_official_target(url, final)
+    print(f"OFFICIAL_SOURCE {url} HTTP {code} final={final} {'PASS' if ok else 'FAIL'}")
+    return ok
+
+
+def check_deadline_source_links(body: str) -> bool:
+    parser = _DeadlineSourceLinkParser()
+    try:
+        parser.feed(body)
+        parser.close()
+    except Exception as e:  # noqa: BLE001 - diagnostic script
+        print(f"DEADLINE_SOURCE_PARSE_ERROR {e!r} FAIL")
+        return False
+
+    ok = True
+    for url in (APPROVED_BOARD_DEADLINES_URL, APPROVED_ASSESSOR_CALENDAR_URL):
+        count = parser.source_hrefs.count(url)
+        link_ok = count == 1
+        print(f"DEADLINE_SOURCE_LINK {url} count={count} {'PASS' if link_ok else 'FAIL'}")
+        ok = ok and link_ok
+
+    old_hits = [h for h in parser.all_hrefs if OLD_BOARD_HREF_MARKER in h]
+    old_ok = not old_hits and OLD_BOARD_HREF_MARKER not in body
+    print(f"DEADLINE_OLD_BOARD_HREF absent={old_ok} hits={old_hits!r} {'PASS' if old_ok else 'FAIL'}")
+    ok = ok and old_ok
+
+    for url in (APPROVED_BOARD_DEADLINES_URL, APPROVED_ASSESSOR_CALENDAR_URL):
+        fetched_ok = _check_official_source_url(url)
+        ok = fetched_ok and ok
+
+    print(f"DEADLINE_SOURCES {'PASS' if ok else 'FAIL'}")
+    return ok
+
+
 def html_to_text(body: str) -> str:
     return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", body))).strip()
 
@@ -83,6 +165,9 @@ def main() -> int:
         print(f"ROUTE {path} HTTP {code} bytes={len(body)}")
         if code != 200:
             hard_fail = True
+        if path == "/deadlines" and code == 200:
+            if not check_deadline_source_links(body):
+                hard_fail = True
         texts[path] = html_to_text(body)
 
     combined = "\n".join(texts.values())
