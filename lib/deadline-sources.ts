@@ -50,7 +50,7 @@ export const OFFICIAL_DEADLINE_SOURCES: readonly OfficialSource[] = [
   },
   {
     label: "Cook County Board of Review — Appeals",
-    href: sourceUrlFor("bor", "https://www.cookcountyboardofreview.com/residential-appeals"),
+    href: "https://www.cookcountyboardofreview.com/dates-and-deadlines",
     note: "The second-level appeal window, which opens separately from the Assessor's and has its own deadline per township.",
   },
   {
