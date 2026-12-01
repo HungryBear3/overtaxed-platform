@@ -33,7 +33,7 @@ import { useState } from "react";
 import type { Township } from "@/lib/townships";
 import type { Deadline2026Status, Township2026View } from "@/lib/deadlines-2026";
 import { cc08, cc16 } from "@/lib/copy/canonical";
-import { DEADLINE_PENDING_NOTICE } from "@/lib/deadline-sources";
+import { BOARD_OF_REVIEW_DEADLINES_URL, DEADLINE_PENDING_NOTICE } from "@/lib/deadline-sources";
 
 const DISTRICT_LABEL: Record<string, string> = {
   "south-west-suburbs": "South & West Suburbs",
@@ -157,6 +157,19 @@ function TownshipHero({
               {isClosed && <> The Assessor window closed <strong>{view.lastFileLabel}</strong>.</>}
               {!official && <> We do not have a verified filing deadline for this township, so this page does not show one.</>}
             </p>
+            {isClosed && (
+              <p className="ot-tp-sub">
+                The Board of Review has a separate filing window.{" "}
+                <a
+                  href={BOARD_OF_REVIEW_DEADLINES_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="ot-tp-secondary-link"
+                >
+                  Check the Board of Review{"\u2019"}s official dates and deadlines.
+                </a>
+              </p>
+            )}
             <div className="ot-tp-hero-cta-row">
               {/* The free-check CTA is keyed to the same projection as the date
                   above it. Offering "run your check" against a window we have

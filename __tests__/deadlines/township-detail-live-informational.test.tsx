@@ -211,6 +211,31 @@ describe("/township/[slug] with a current (hypothetical) informational snapshot"
     }
   });
 
+  it("Board of Review link: only a verified closed row links to the county BOR dates page", async () => {
+    const BOR_URL = "https://www.cookcountyboardofreview.com/dates-and-deadlines";
+    const escapedUrl = BOR_URL.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+    const anchorRe = new RegExp(`<a\\b[^>]*\\bhref="${escapedUrl}"[^>]*>`, "g");
+    const views = await indexViews();
+    for (const status of ["closed", "open", "upcoming", "pending"] as const) {
+      const view = [...views.values()].find(v => v.status === status);
+      expect({ status, present: Boolean(view) }).toEqual({ status, present: true });
+      const r = await renderRoute(view!.slug);
+      const anchors = r.html.match(anchorRe) ?? [];
+      if (status === "closed") {
+        expect(view!.official).toBeTruthy();
+        expect(anchors).toHaveLength(1);
+        expect(r.html.split(BOR_URL).length - 1).toBe(1);
+        expect(r.visible).toContain("The Board of Review has a separate filing window.");
+        expect(r.visible).toContain("Check the Board of Review\u2019s official dates and deadlines.");
+      } else {
+        expect(anchors).toHaveLength(0);
+        expect(r.html).not.toContain(BOR_URL);
+        expect(r.visible).not.toContain("The Board of Review has a separate filing window.");
+        expect(r.visible).not.toContain("Check the Board of Review\u2019s official dates and deadlines.");
+      }
+    }
+  });
+
   it("FAQ makes no unsupported late-filing, postmark or cannot-raise claim", async () => {
     const views = await indexViews();
     const official = [...views.values()].find(v => v.official)!;
