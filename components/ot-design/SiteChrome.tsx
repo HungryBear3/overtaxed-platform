@@ -5,7 +5,7 @@ import { freeCheckMeasurementRequestFields } from "@/lib/analytics/free-check-me
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { buildTickerItems, TICKER_STANDING_ITEM, TOWNSHIPS } from "@/lib/townships";
-import { CC_12, CC_18 } from "@/lib/copy/canonical";
+import { CC_02, CC_12, CC_18 } from "@/lib/copy/canonical";
 import { NEUTRAL_REPORT_LIMITS, NEUTRAL_REPORT_NAME } from "@/lib/copy/neutral-report";
 import { analytics } from "@/lib/analytics/events";
 import { isPreviewFreeCheckResponse } from "@/lib/analytics/free-check-funnel";
@@ -378,15 +378,15 @@ export function StickyAddressBar() {
         const payload = data?.result ?? data;
         analytics.freeCheckCompleted({
           surface: "sticky_bar",
-          outcome: payload?.outcome,
+          outcome: payload?.disclosure === CC_02 ? payload?.outcome : null,
           windowStatus: payload?.appealWindowStatus?.status,
           preview: isPreviewFreeCheckResponse(data) || isPreviewFreeCheckResponse(payload),
           measurement: data?.measurement,
         });
         window.dispatchEvent(new CustomEvent("ot:free-check-result", {
           detail: {
-            result: data?.result ?? data,
-            preview: Boolean(data?.preview || data?.mode === "preview_noop" || data?.source === "preview-noop"),
+            result: payload,
+            preview: isPreviewFreeCheckResponse(data) || isPreviewFreeCheckResponse(data?.result),
             submittedInput,
           },
         }));

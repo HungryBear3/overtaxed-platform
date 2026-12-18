@@ -379,7 +379,10 @@ function keysOf(value: unknown): string[] {
   return []
 }
 
-function expectNoComparison(result: Awaited<ReturnType<typeof check>>) {
+function expectNoComparison(
+  result: Awaited<ReturnType<typeof check>>,
+  rendered: "unavailable" | "shortfall" = "unavailable",
+) {
   const { status, body, calls, markup } = result
   expect(status).toBe(200)
   expect(body.comps).toEqual([])
@@ -404,7 +407,24 @@ function expectNoComparison(result: Awaited<ReturnType<typeof check>>) {
   expect(calls.filter((call) => call.dataset === PARCEL_SALES)).toEqual([])
   expect(calls.filter((call) => call.dataset === NEIGHBORHOODS)).toEqual([])
 
-  expect(markup).toContain('data-testid="free-comparison-unavailable"')
+  if (rendered === "shortfall") {
+    // A proven comparable shortfall is not a failed read. It renders the records-first
+    // shortfall card, which states the floor and shows no median and no figures.
+    expect(body.outcome.code).toBe("insufficient_evidence")
+    expect(["no_comparables", "below_min_comparable_count"]).toContain(body.outcome.reason)
+    expect(markup).toContain('data-testid="records-first"')
+    expect(markup).toContain('data-records-first="shortfall"')
+    expect(markup).not.toContain('data-records-first="numeric"')
+    expect(markup).not.toContain('data-testid="records-first-records"')
+    expect(markup).toContain(
+      "Fewer than 3 properties met the comparison rules, so this check shows no median and draws no conclusion about your property.",
+    )
+    expect(markup).not.toContain('data-testid="free-comparison-unavailable"')
+    expect(markup).not.toContain("Your assessed value per building sq ft")
+    expect(markup).not.toContain("Difference from comparable median")
+  } else {
+    expect(markup).toContain('data-testid="free-comparison-unavailable"')
+  }
   expect(markup).not.toContain("Comparable median (")
   expect(markup).not.toContain("Avg of")
   for (const peer of [...QUALIFIED, ...REJECTED]) expect(markup).not.toContain(dashed(pinAt(peer.n)))
@@ -728,7 +748,7 @@ describe("controlled synthetic transport: a refused read or subject withholds th
     const parcels = [SUBJECT, PEER_A, PEER_B, ...REJECTED]
     await expect(buildReport({ parcels })).resolves.toEqual({ ok: false, blocker: "INSUFFICIENT_COMPARABLES" })
 
-    expectNoComparison(await check({ parcels }))
+    expectNoComparison(await check({ parcels }), "shortfall")
   })
 
   it.each([["299"], ["517"]])("withholds for an unsupported subject class %s", async (subjectClass) => {
@@ -803,7 +823,7 @@ describe("controlled synthetic transport: an unusable peer is left out and count
     const out = new Set([pinAt(PEER_A.n), pinAt(PEER_B.n), pinAt(PEER_C.n)])
     const mutate = (row: Row, context: FaultContext): Row | null =>
       context.dataset === CHARACTERISTICS && out.has(String(row.pin)) ? null : row
-    expectNoComparison(await check({ mutate }))
+    expectNoComparison(await check({ mutate }), "shortfall")
   })
 
   it("does not let an excluded peer's value reach the median", async () => {

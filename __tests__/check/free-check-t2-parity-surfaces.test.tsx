@@ -306,18 +306,58 @@ describe("jsdom: the no-conclusion line under the Insufficient evidence headline
     })
   })
 
-  it("sits directly under the headline on /check, beside a brief", () => {
-    const shown = line(renderResult(available()))
+  const RECORDS_FIRST_RECORDS = [
+    "Your assessed value per building sq ft: $20.00",
+    "Comparable median (3 properties, you excluded): $16.00",
+    "Difference from comparable median assessed value per building sq ft (3 properties, you excluded): +25.0%",
+    SUBJECT_TOTAL,
+  ]
+  const RECORDS_FIRST_LIMITS = [
+    "Sample adequacy: NOT QUALIFIED. Assessed values only, not market value or savings.",
+    "\u201cNOT QUALIFIED\u201d describes this data sample: whether it is large enough to rely on has not been validated. It does not mean the property or its owner is ineligible for anything.",
+    "The difference from the comparable median does not establish overassessment or tax savings.",
+  ]
 
-    expect(shown?.textContent).toBe(FREE_COMPARISON_NO_CONCLUSION_TEXT)
-    expect(shown?.previousElementSibling?.textContent).toBe(CC_05)
+  const expectRecordsThenLimitsThenConclusion = (surface: HTMLElement) => {
+    const sections = surface.querySelectorAll('[data-testid="records-first"]')
+    expect(sections).toHaveLength(1)
+    const section = sections[0] as HTMLElement
+    expect(section.getAttribute("data-records-first")).toBe("numeric")
+
+    const records = section.querySelector('[data-testid="records-first-records"]')
+    const limits = section.querySelector('[data-testid="records-first-limits"]')
+    const conclusion = section.querySelector('[data-testid="records-first-conclusion"]')
+    expect(records).not.toBeNull()
+    expect(limits).not.toBeNull()
+    expect(conclusion).not.toBeNull()
+    const r = records as HTMLElement
+    const l = limits as HTMLElement
+    const c = conclusion as HTMLElement
+
+    // Actual DOM order: records, then limits, then the conclusion.
+    expect(r.nextElementSibling).toBe(l)
+    expect(l.nextElementSibling).toBe(c)
+    expect(r.compareDocumentPosition(l) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(l.compareDocumentPosition(c) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
+    const lines = (el: HTMLElement) => Array.from(el.querySelectorAll("p"), (p) => p.textContent)
+
+    expect(r.querySelector("h3")?.textContent).toBe("What county records show")
+    expect(lines(r)).toEqual(RECORDS_FIRST_RECORDS)
+
+    expect(l.querySelector("h3")?.textContent).toBe("What these records cannot tell us")
+    expect(lines(l)).toEqual(RECORDS_FIRST_LIMITS)
+
+    expect(c.querySelector("h3")?.textContent).toBe("What this check concludes")
+    expect(lines(c)).toEqual([CC_05])
+  }
+
+  it("places records, then limits, then the unchanged CC-05 on /check, beside a brief", () => {
+    expectRecordsThenLimitsThenConclusion(renderResult(available()))
   })
 
-  it("sits directly under the headline on the homepage, beside a brief", async () => {
-    const shown = line(await heroResult(available()))
-
-    expect(shown?.textContent).toBe(FREE_COMPARISON_NO_CONCLUSION_TEXT)
-    expect(shown?.previousElementSibling?.textContent).toBe(CC_05)
+  it("places records, then limits, then the unchanged CC-05 on the homepage, beside a brief", async () => {
+    expectRecordsThenLimitsThenConclusion(await heroResult(available()))
   })
 
   it.each<[string, Record<string, unknown>]>([

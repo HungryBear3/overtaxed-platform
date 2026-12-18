@@ -1,6 +1,9 @@
 "use client"
 
 import { KeepCheck } from './KeepCheck'
+import { RecordsFirstSection } from './RecordsFirstSection'
+import { provenComparableShortfall, recordsFirstView, type RecordsFirstInput } from "@/lib/free-check-records-first"
+import { isPreviewFreeCheckResponse } from "@/lib/analytics/free-check-funnel"
 import { useState } from "react"
 import Link from "next/link"
 
@@ -187,7 +190,14 @@ export function FreeCheckResult({ result }: Props) {
   // subject or for any comparable, which is the common case for a recently
   // transferred parcel and for most of the equity comps.
   const showRecordComparison = outcome?.showRecordComparison ?? false
-  const canOffer = outcome?.allowCheckout === true
+  // A preview is a labelled sample and never an offer, whatever outcome or
+  // window it carries. Read through the shared helper; also reading a nested
+  // response only ever makes this more conservative.
+  const preview =
+    isPreviewFreeCheckResponse(result) ||
+    isPreviewFreeCheckResponse((result as { result?: unknown }).result)
+  const canOffer = !preview
+    && outcome?.allowCheckout === true
     && result.appealWindowStatus?.status === "open"
     && result.appealWindowStatus?.pendingReason === null
     && result.appealWindowStatus?.showDates === true
@@ -202,6 +212,24 @@ export function FreeCheckResult({ result }: Props) {
       : null
   const provenance = brief ? describeComparisonEvidence(result.comparisonEvidence) : null
   const comparisonUnavailable = !brief && !result.noAssessedValue && result.sharedMetric !== undefined
+  // Records-first card. Entered only for a trusted, real, non-preview
+  // insufficient_evidence result carrying a validated comparison or a proven
+  // comparable shortfall. Every other payload keeps the rendering below as is.
+  // Preview payloads are excluded by the real-source requirement.
+  const recordsInput: RecordsFirstInput = {
+    outcome,
+    disclosure: result.disclosure,
+    sharedMetric: result.sharedMetric,
+    comparisonEvidence: result.comparisonEvidence,
+    insufficientComparisonMinimum: result.insufficientComparisonMinimum,
+    noAssessedValue: result.noAssessedValue,
+    source: result.source,
+    preview,
+  }
+  const recordsFirst = recordsFirstView(recordsInput)
+  // The one proven shortfall boolean. The fallback line and the device save
+  // consume this, never the raw minimum.
+  const shortfallProven = provenComparableShortfall(recordsInput)
 
   // The generated appeal argument, and only when the route released figures.
   //
@@ -326,6 +354,11 @@ export function FreeCheckResult({ result }: Props) {
       {/* ── Main Result Card ────────────────────────────────────────────── */}
       <div className="bg-white border border-gray-200 rounded-xl p-6 shadow-sm">
         <h2 className="text-lg font-bold text-gray-900 mb-2">Your free check result</h2>
+        {preview && (
+          <p data-testid="free-check-sample-identity" role="note" className="text-sm font-semibold text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mb-3">
+            Sample data — this is a preview sample, not a Cook County lookup for your property. Live public-record results run only on the production domain.
+          </p>
+        )}
 
         {/* Address + property metadata chips */}
         <p className="text-sm text-gray-600 mb-1">
@@ -375,34 +408,36 @@ export function FreeCheckResult({ result }: Props) {
             string verbatim. The wire copy is now checked, not trusted, and any
             mismatch is surfaced rather than shown. */}
         <p className="text-sm text-gray-600 mb-3" role="note">{CC_02}</p>
-        <p className="text-2xl font-bold text-gray-900 mb-2">{headline}</p>
-      {outcome?.reason === "no_comparables" && (
+        {!recordsFirst && <p className="text-2xl font-bold text-gray-900 mb-2">{headline}</p>}
+      {!recordsFirst && outcome?.reason === "no_comparables" && (
         <p role="note">Check the property class and building details on your assessment notice against the Assessor’s record.</p>
       )}
       {outcome?.reason === "property_class_unsupported" && (
         <p role="note">This check does not cover the property class on file. Confirm the class on your assessment notice before using the county’s appeal resources.</p>
       )}
-        {brief && outcome?.code === "insufficient_evidence" && (
+        {!recordsFirst && brief && outcome?.code === "insufficient_evidence" && (
           <p data-testid="free-comparison-no-conclusion" className="text-sm text-gray-700 mb-4">
             {FREE_COMPARISON_NO_CONCLUSION_TEXT}
           </p>
         )}
-      {brief && outcome?.reason === "no_comparable_level" && (
+      {!recordsFirst && brief && outcome?.reason === "no_comparable_level" && (
         <p role="note">Compare your assessed value per square foot with the median below, then check the building area against your notice. A difference alone does not establish overassessment or tax savings.</p>
       )}
         {result.sourceCaveat && (
           <p className="text-sm text-gray-500 mb-6">{result.sourceCaveat}</p>
         )}
 
-        {comparisonUnavailable && (
+        {recordsFirst && <RecordsFirstSection view={recordsFirst} variant="check" />}
+
+        {!recordsFirst && comparisonUnavailable && (
           <p data-testid="free-comparison-unavailable" className="text-sm text-gray-700 mb-4">
-            {result.insufficientComparisonMinimum === 3 && result.sharedMetric === null && 'Fewer than 3 properties met the comparison rules. '}
+            {shortfallProven && 'Fewer than 3 properties met the comparison rules. '}
             {FREE_COMPARISON_UNAVAILABLE_TEXT}
           </p>
         )}
 
         {/* The free comparison's figures, in the accepted brief's words. */}
-        {brief && (
+        {!recordsFirst && brief && (
           <div data-testid="free-comparison-brief" className="rounded-xl bg-gray-50 border border-gray-200 p-4 mb-4 space-y-1">
             <p className="text-sm text-gray-700">{brief.subjectTotal}</p>
             <p className="text-lg font-bold text-gray-900">{brief.subject}</p>
@@ -691,8 +726,8 @@ export function FreeCheckResult({ result }: Props) {
         </div>
       )}
 
-      {result.source === 'Cook County Open Data' && (brief || comparisonUnavailable) && (
-        <KeepCheck brief={brief} shortfall={result.insufficientComparisonMinimum === 3} provenance={provenance} pins={brief && Array.isArray(result.comps) ? result.comps.map(c=>c.pin) : []} />
+      {!preview && result.source === 'Cook County Open Data' && (brief || comparisonUnavailable) && (
+        <KeepCheck brief={brief} shortfall={shortfallProven} provenance={provenance} pins={brief && Array.isArray(result.comps) ? result.comps.map(c=>c.pin) : []} />
       )}
       {/* ── What Happens Next (fallback CTA when no argument) ────────────── */}
       {!appealArgumentText && !result.noAssessedValue && (

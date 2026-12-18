@@ -1,7 +1,9 @@
 "use client";
 import { CheckWaiting } from "@/components/check/CheckWaiting";
-import { useCheckRequest } from "@/components/check/useCheckRequest";
+import { responseSubjectPinMatches, SUBJECT_PIN_MISMATCH_TEXT, useCheckRequest } from "@/components/check/useCheckRequest";
 import { KeepCheck } from '@/components/check/KeepCheck'
+import { RecordsFirstSection } from "@/components/check/RecordsFirstSection";
+import { provenComparableShortfall, recordsFirstView, type RecordsFirstView } from "@/lib/free-check-records-first";
 import { freeCheckMeasurementRequestFields } from "@/lib/analytics/free-check-measurement-client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -10,7 +12,8 @@ import {
   LiveTicker,
 } from "@/components/ot-design/SiteChrome";
 import { analytics } from "@/lib/analytics/events";
-import { CC_01, CC_10, CC_11, CC_12 } from "@/lib/copy/canonical";
+import { isPreviewFreeCheckResponse } from "@/lib/analytics/free-check-funnel";
+import { CC_01, CC_02, CC_05, CC_10, CC_11, CC_12 } from "@/lib/copy/canonical";
 import {
   FREE_COMPARISON_NO_CONCLUSION_TEXT,
   FREE_COMPARISON_UNAVAILABLE_TEXT,
@@ -65,12 +68,16 @@ type Result = {
   /** The route withheld the comparison, as distinct from an older payload. */
   comparisonUnavailable: boolean;
   insufficientComparisonMinimum?: number;
+  /** The one proven comparable-shortfall boolean, from the shared helper. */
+  comparisonShortfallProven?: boolean;
   /** How the route selected the comparables, when it said. Never inferred. */
   compsLabel: string | null;
   /** The route's single evaluated outcome. Null only for a malformed response. */
   outcome: ResultOutcome | null;
-  /** CC-02, from the route. Rendered above every state. */
-  disclosure: string | null;
+  /** Whether the wire disclosure equalled CC-02 exactly. CC-02 itself always renders from the module. */
+  disclosureTrusted: boolean;
+  /** Records-first card view from the shared helper. Null keeps the existing card. */
+  recordsFirst: RecordsFirstView | null;
   preview?: boolean;
   submittedInput?: string;
   source?: string;
@@ -108,6 +115,8 @@ type RawCheckResult = Omit<Partial<Result>, "comps"> & {
   } | null;
   source?: string | null;
   mode?: string | null;
+  /** Checked against CC-02, never rendered. */
+  disclosure?: unknown;
 };
 
 /** Null, not a fallback. A number we do not have must not become one we do. */
@@ -158,11 +167,27 @@ function normalizeCheckResult(
 
   const verifiedOpen = status === "open" && Boolean(aw?.closeDate);
 
-  const outcome = isCanonicalFreeCheckOutcome(r.outcome) ? r.outcome : null;
+  // CC-02 must arrive exactly. Missing, null or altered disclosure means the
+  // payload did not come from a build that agrees with the copy contract, so
+  // nothing else it asserts is trusted: no outcome, no figures, no offer.
+  const disclosureTrusted = r.disclosure === CC_02;
+  const outcome = disclosureTrusted && isCanonicalFreeCheckOutcome(r.outcome) ? r.outcome : null;
   const comparisonBrief =
     outcome?.showRecordComparison && isFreeCheckSharedMetric(r.sharedMetric)
       ? freeComparisonBrief(r.sharedMetric)
       : null;
+  // One input for the card and the proven shortfall boolean, so the fallback
+  // line and the device save can never disagree with the card.
+  const recordsInput = {
+    outcome,
+    disclosure: r.disclosure,
+    sharedMetric: r.sharedMetric,
+    comparisonEvidence: r.comparisonEvidence,
+    insufficientComparisonMinimum: r.insufficientComparisonMinimum,
+    noAssessedValue: r.noAssessedValue,
+    source: r.source,
+    preview,
+  };
 
   return {
     address: subject
@@ -174,9 +199,9 @@ function normalizeCheckResult(
     windowCloses: closeLabel && township ? `${township} window closes ${closeLabel}` : null,
     windowOpens: openLabel ? `Opens ${openLabel}` : null,
     windowDaysRemaining: verifiedOpen ? daysUntilIso(aw?.closeDate) : null,
-    yourAssessed: asFiniteNumber(subject?.assessedTotalValue ?? r.yourAssessed),
-    compsAvg: asFiniteNumber(r.avgComparableAssessedValue ?? r.compsAvg),
-    assessmentLevel: asFiniteNumber(r.equityRatio ?? r.assessmentLevel),
+    yourAssessed: disclosureTrusted ? asFiniteNumber(subject?.assessedTotalValue ?? r.yourAssessed) : null,
+    compsAvg: disclosureTrusted ? asFiniteNumber(r.avgComparableAssessedValue ?? r.compsAvg) : null,
+    assessmentLevel: disclosureTrusted ? asFiniteNumber(r.equityRatio ?? r.assessmentLevel) : null,
     overpayPerYear: null,
     overpay3Year: null,
     comps: asFiniteNumber(r.compCount ?? r.comps) ?? 0,
@@ -187,12 +212,13 @@ function normalizeCheckResult(
         ? r.comps.flatMap((comp: { pin?: unknown } | null) => (typeof comp?.pin === "string" ? [comp.pin] : []))
         : [],
     comparisonUnavailable: !comparisonBrief && !r.noAssessedValue && r.sharedMetric !== undefined,
-    insufficientComparisonMinimum: r.sharedMetric === null && r.insufficientComparisonMinimum === 3 ? 3 : undefined,
+    comparisonShortfallProven: provenComparableShortfall(recordsInput),
     compsLabel: typeof r.compSelection?.label === "string" ? r.compSelection.label : null,
     // The homepage is a second consumer of the same response used by /check.
     // It must not trust a capability tuple that the shared matrix rejects.
     outcome,
-    disclosure: typeof r.disclosure === "string" ? r.disclosure : null,
+    disclosureTrusted,
+    recordsFirst: recordsFirstView(recordsInput),
     preview,
     submittedInput: submittedInput.trim(),
     source: typeof r.source === "string" ? r.source : undefined,
@@ -488,10 +514,21 @@ function HeroCheckCard({
           );
           return;
         }
+        const isPreview = isPreviewFreeCheckResponse(data) || isPreviewFreeCheckResponse(data?.result);
+        // A response for a different parcel than the PIN submitted or the
+        // candidate selected is refused before it can render, count as a
+        // completion, or replace anything. Address-only lookups expect no PIN.
+        // The exact object that will be published. Identity is checked on it,
+        // never on a sibling the helper might otherwise have unwrapped.
+        const payload = data?.result ?? data;
+        if (!isPreview && !responseSubjectPinMatches(payload, mode === "pin" ? pin : selectedPin ?? null)) {
+          onResult(null);
+          onError(SUBJECT_PIN_MISMATCH_TEXT);
+          return;
+        }
         setCandidates([]);
         setCandidateTotal(0);
-        const isPreview = Boolean(data?.preview || data?.mode === "preview_noop" || data?.source === "preview-noop");
-        const normalized = normalizeCheckResult(data?.result ?? data, isPreview, submittedInput);
+        const normalized = normalizeCheckResult(payload, isPreview, submittedInput);
         onResult(normalized);
         // Qualification is read off the route's evaluated outcome, which
         // `normalizeCheckResult` has already refused to accept unless the shared
@@ -732,35 +769,37 @@ function HeroCheckResult({
       )}
       {/* CC-02 sits above the outcome on every state, not beneath the figures
           where it read as a footnote to a number. */}
-      {result.disclosure && (
-        <p className="ot-result-altline" role="note">{result.disclosure}</p>
-      )}
+      <p className="ot-result-altline" role="note">{CC_02}</p>
 
+      {result.recordsFirst ? (
+        <RecordsFirstSection view={result.recordsFirst} variant="home" />
+      ) : (
       <div className={`ot-result-savings${result.preview ? " ot-result-savings--sample" : ""}`}>
         {/* The headline is CC-03…CC-06, byte-exact, chosen by the route. */}
         <div className="ot-result-savings-label">
-          {result.outcome?.headline ?? "We could not complete this check."}
+          {result.outcome?.headline ?? (result.disclosureTrusted ? "We could not complete this check." : CC_05)}
         </div>
 
       </div>
-      {result.outcome?.reason === "no_comparables" && (
+      )}
+      {!result.recordsFirst && result.outcome?.reason === "no_comparables" && (
         <p role="note">Check the property class and building details on your assessment notice against the Assessor’s record.</p>
       )}
       {result.outcome?.reason === "property_class_unsupported" && (
         <p role="note">This check does not cover the property class on file. Confirm the class on your assessment notice before using the county’s appeal resources.</p>
       )}
-      {result.comparisonBrief && result.outcome?.code === "insufficient_evidence" && (
+      {!result.recordsFirst && result.comparisonBrief && result.outcome?.code === "insufficient_evidence" && (
         <div className="ot-result-altline" role="note" data-testid="free-comparison-no-conclusion">
           {FREE_COMPARISON_NO_CONCLUSION_TEXT}
         </div>
       )}
-      {result.comparisonBrief && result.outcome?.reason === "no_comparable_level" && (
+      {!result.recordsFirst && result.comparisonBrief && result.outcome?.reason === "no_comparable_level" && (
         <p role="note">Compare your assessed value per square foot with the median below, then check the building area against your notice. A difference alone does not establish overassessment or tax savings.</p>
       )}
       {result.preview && <div className="ot-result-sample-strip">SAMPLE DATA</div>}
-      {result.comparisonUnavailable && (
+      {!result.recordsFirst && result.comparisonUnavailable && (
         <div className="ot-result-altline" role="note" data-testid="free-comparison-unavailable">
-          {result.insufficientComparisonMinimum === 3 && 'Fewer than 3 properties met the comparison rules. '}
+          {result.comparisonShortfallProven === true && 'Fewer than 3 properties met the comparison rules. '}
           {FREE_COMPARISON_UNAVAILABLE_TEXT}
         </div>
       )}
@@ -773,7 +812,7 @@ function HeroCheckResult({
             </div>
           )}
           {/* The free comparison's figures, in the same words as /check. */}
-          {result.comparisonBrief && (
+          {!result.recordsFirst && result.comparisonBrief && (
             <div data-testid="free-comparison-brief">
               <div className="ot-result-row">
                 <span className="ot-result-row-key">{result.comparisonBrief.subjectTotal}</span>
@@ -797,6 +836,11 @@ function HeroCheckResult({
                   Comparable PINs: {result.comparablePins.join(", ")}
                 </div>
               )}
+            </div>
+          )}
+          {result.recordsFirst && result.comparablePins.length > 0 && (
+            <div className="ot-result-altline" role="note">
+              Comparable PINs: {result.comparablePins.join(", ")}
             </div>
           )}
           {!result.comparisonBrief && result.compsAvg !== null && (
@@ -837,7 +881,7 @@ function HeroCheckResult({
       />
 
       {!result.preview && result.source === 'Cook County Open Data' && (result.comparisonBrief || result.comparisonUnavailable) && (
-        <KeepCheck brief={result.comparisonBrief} shortfall={result.insufficientComparisonMinimum === 3} provenance={result.comparisonProvenance} pins={result.comparablePins} />
+        <KeepCheck brief={result.comparisonBrief} shortfall={result.comparisonShortfallProven === true} provenance={result.comparisonProvenance} pins={result.comparablePins} />
       )}
       {!result.preview && !canOffer && <FollowupSignup result={result} />}
       {canOffer ? (
@@ -1745,7 +1789,7 @@ export default function HomePage({ neutralReport = false }: { neutralReport?: bo
         return;
       }
       setCheckError("");
-      setResult(normalizeCheckResult(detail?.result, Boolean(detail?.preview ?? true), detail?.submittedInput ?? ""));
+      setResult(normalizeCheckResult(detail?.result, Boolean(detail?.preview ?? true) || isPreviewFreeCheckResponse(detail?.result), detail?.submittedInput ?? ""));
     }
     window.addEventListener(FREE_CHECK_RESULT_EVENT, handleStickyResult);
     window.addEventListener("ot:free-check-intent", handleIntent);

@@ -1,7 +1,7 @@
 "use client"
 
 import { CheckWaiting } from "./CheckWaiting"
-import { useCheckRequest } from "./useCheckRequest"
+import { isFlatFreeCheckSuccess, MALFORMED_RESPONSE_TEXT, responseSubjectPinMatches, SUBJECT_PIN_MISMATCH_TEXT, useCheckRequest } from "./useCheckRequest"
 import { freeCheckMeasurementRequestFields } from "@/lib/analytics/free-check-measurement-client";
 import { useState, useRef, useCallback } from "react"
 import type { Result } from "./FreeCheckResult"
@@ -152,6 +152,24 @@ export function FreeCheckForm({ onResult, onReset }: Props) {
         }
         return
       }
+      // One flat success contract. A payload carrying a nested `result` (alone
+      // or beside flat fields), or lacking a usable flat subject, is refused
+      // here — before identity, preview detection, analytics or onResult — so
+      // every later step reads the one object that would be published. This
+      // applies to address-only lookups too, which have no expected PIN.
+      if (!isFlatFreeCheckSuccess(data)) {
+        setError(MALFORMED_RESPONSE_TEXT)
+        return
+      }
+      // Identity before anything is trusted: a response for a different parcel
+      // than the PIN submitted or the candidate selected never reaches the
+      // renderer, completion analytics, or the result. Address-only lookups have
+      // no expected PIN. A flat preview is a labelled sample, not a claim of identity.
+      const preview = isPreviewFreeCheckResponse(data)
+      if (!preview && !responseSubjectPinMatches(data, mode === "pin" ? pin : selectedPin ?? null)) {
+        setError(SUBJECT_PIN_MISMATCH_TEXT)
+        return
+      }
       setCandidates([])
       setCandidateTotal(0)
       // One completion per authoritative result, emitted from the response the
@@ -162,7 +180,7 @@ export function FreeCheckForm({ onResult, onReset }: Props) {
         surface: "check_page",
         outcome: data?.outcome,
         windowStatus: data?.appealWindowStatus?.status,
-        preview: isPreviewFreeCheckResponse(data),
+        preview,
         measurement: data?.measurement,
       })
       onResult(data)
