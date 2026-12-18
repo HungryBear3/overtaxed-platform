@@ -1,6 +1,9 @@
 "use client";
+import { CheckWaiting } from "@/components/check/CheckWaiting";
+import { useCheckRequest } from "@/components/check/useCheckRequest";
+import { KeepCheck } from '@/components/check/KeepCheck'
 import { freeCheckMeasurementRequestFields } from "@/lib/analytics/free-check-measurement-client";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   StatusChip,
   StickyAddressBar,
@@ -48,6 +51,7 @@ type Result = {
   windowOpens: string | null;
   /** Null unless the window verified open. Never defaulted. */
   windowDaysRemaining: number | null;
+  windowCheckoutAllowed?: boolean;
   yourAssessed: number | null;
   compsAvg: number | null;
   assessmentLevel: number | null;
@@ -60,6 +64,7 @@ type Result = {
   comparablePins: string[];
   /** The route withheld the comparison, as distinct from an older payload. */
   comparisonUnavailable: boolean;
+  insufficientComparisonMinimum?: number;
   /** How the route selected the comparables, when it said. Never inferred. */
   compsLabel: string | null;
   /** The route's single evaluated outcome. Null only for a malformed response. */
@@ -98,6 +103,7 @@ type RawCheckResult = Omit<Partial<Result>, "comps"> & {
     openDate?: string | null;
     closeDate?: string | null;
     pendingReason?: string | null;
+    showDates?: boolean;
     allowCheckout?: boolean | null;
   } | null;
   source?: string | null;
@@ -164,14 +170,15 @@ function normalizeCheckResult(
       : (r.address ?? "This property"),
     township,
     windowStatus: status,
+    windowCheckoutAllowed: status === "open" && aw?.pendingReason === null && aw?.showDates === true && aw?.allowCheckout === true,
     windowCloses: closeLabel && township ? `${township} window closes ${closeLabel}` : null,
     windowOpens: openLabel ? `Opens ${openLabel}` : null,
     windowDaysRemaining: verifiedOpen ? daysUntilIso(aw?.closeDate) : null,
     yourAssessed: asFiniteNumber(subject?.assessedTotalValue ?? r.yourAssessed),
     compsAvg: asFiniteNumber(r.avgComparableAssessedValue ?? r.compsAvg),
     assessmentLevel: asFiniteNumber(r.equityRatio ?? r.assessmentLevel),
-    overpayPerYear: asFiniteNumber(r.potentialOverpaymentPerYear ?? r.overpayPerYear),
-    overpay3Year: asFiniteNumber(r.potentialOverpayment3Year ?? r.overpay3Year),
+    overpayPerYear: null,
+    overpay3Year: null,
     comps: asFiniteNumber(r.compCount ?? r.comps) ?? 0,
     comparisonBrief,
     comparisonProvenance: comparisonBrief ? describeComparisonEvidence(r.comparisonEvidence) : null,
@@ -180,6 +187,7 @@ function normalizeCheckResult(
         ? r.comps.flatMap((comp: { pin?: unknown } | null) => (typeof comp?.pin === "string" ? [comp.pin] : []))
         : [],
     comparisonUnavailable: !comparisonBrief && !r.noAssessedValue && r.sharedMetric !== undefined,
+    insufficientComparisonMinimum: r.sharedMetric === null && r.insufficientComparisonMinimum === 3 ? 3 : undefined,
     compsLabel: typeof r.compSelection?.label === "string" ? r.compSelection.label : null,
     // The homepage is a second consumer of the same response used by /check.
     // It must not trust a capability tuple that the shared matrix rejects.
@@ -365,30 +373,65 @@ function HeroCheckCard({
   error,
   onResult,
   onError,
+  onAttempt,
   neutralReport = false,
 }: {
   result: Result | null;
   error: string;
   onResult: (r: Result | null) => void;
   onError: (message: string) => void;
+  onAttempt?: () => void;
   neutralReport?: boolean;
 }) {
   const [pin, setPin] = useState("");
   const [mode, setMode] = useState<"address" | "pin">("address");
   const [address, setAddress] = useState("");
-  const [loading, setLoading] = useState(false);
+  const { loading, begin, cancel, isPending } = useCheckRequest();
   // The selection step, raised by the route rather than resolved by it when an
   // address stands for more than one parcel. Empty on every other path.
   const [candidates, setCandidates] = useState<HeroAddressCandidate[]>([]);
   const [candidateTotal, setCandidateTotal] = useState(0);
 
+  const requestSeq = useRef(0);
+  const invalidatePending = useCallback(() => {
+    requestSeq.current += 1;
+    cancel();
+    setCandidates([]);
+    setCandidateTotal(0);
+    onError("");
+    window.dispatchEvent(new CustomEvent("ot:free-check-intent", { detail: { surface: "hero" } }));
+  }, [onError, cancel]);
+
+  useEffect(() => {
+    const invalidate = (event: Event) => {
+      if ((event as CustomEvent).detail?.surface === "hero") return;
+      requestSeq.current += 1;
+      cancel();
+      setCandidates([]);
+      setCandidateTotal(0);
+    };
+    window.addEventListener("ot:free-check-intent", invalidate);
+    window.addEventListener(FREE_CHECK_RESULT_EVENT, invalidate);
+    return () => {
+      requestSeq.current += 1;
+      window.removeEventListener("ot:free-check-intent", invalidate);
+      window.removeEventListener(FREE_CHECK_RESULT_EVENT, invalidate);
+    };
+  }, [cancel]);
+
   const handlePinChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    invalidatePending();
     setPin(formatPinDisplay(e.target.value));
-  }, []);
+  }, [invalidatePending]);
 
   const runCheck = useCallback(
-    async (selectedPin?: string) => {
-      setLoading(true);
+    async (selectedPin?: string, selectedAddress?: string) => {
+      const request = begin();
+      if (!request) return;
+      const seq = ++requestSeq.current;
+      window.dispatchEvent(new CustomEvent("ot:free-check-intent", { detail: { surface: "hero", attempted: true } }));
+      onAttempt?.();
+
       onError("");
       if (!selectedPin) {
         setCandidates([]);
@@ -403,14 +446,16 @@ function HeroCheckCard({
         const lookup =
           mode === "pin"
             ? { mode, pin }
-            : { mode, address, ...(selectedPin ? { selectedPin } : {}) };
+            : { mode, address, ...(selectedPin ? { selectedPin, selectedAddress } : {}) };
         const res = await fetch("/api/free-check", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ ...freeCheckMeasurementRequestFields(), ...lookup }),
+          signal: request.signal,
         });
         const data = await res.json().catch(() => null);
-        setLoading(false);
+        if (seq !== requestSeq.current || !request.isCurrent()) return;
+
         if (res.ok === false) {
           onResult(null);
           // A building with several parcels is a question, not a failure. The
@@ -461,23 +506,25 @@ function HeroCheckCard({
           measurement: data?.measurement,
         });
       } catch {
-        setLoading(false);
+        if (seq !== requestSeq.current || !request.isCurrent()) return;
+
         onResult(null);
         onError("We couldn't complete the lookup. Please try again, or enter your 14-digit PIN.");
-      }
+      } finally { request.finish(); }
     },
-    [address, pin, mode, onResult, onError],
+    [address, pin, mode, onResult, onError, onAttempt, begin],
   );
 
   const handleSubmit = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
+      if (isPending()) return;
       // One start per submission. Selecting a parcel from the ambiguity list
       // calls `runCheck` directly and is not counted again.
       analytics.freeCheckStarted({ surface: "home_hero", inputMode: mode });
       await runCheck();
     },
-    [runCheck, mode],
+    [runCheck, mode, isPending],
   );
 
   if (result) {
@@ -486,6 +533,7 @@ function HeroCheckCard({
         result={result}
         neutralReport={neutralReport}
         onReset={() => {
+          invalidatePending();
           setPin("");
           onError("");
           onResult(null);
@@ -496,6 +544,7 @@ function HeroCheckCard({
 
   return (
     <form className="ot-check-card" onSubmit={handleSubmit}>
+      {loading && <CheckWaiting onCancel={invalidatePending} />}
       <div className="ot-check-head">
         <div className="ot-check-eyebrow">Free Check · No signup</div>
         <div className="ot-check-title">Start your free check</div>
@@ -532,7 +581,10 @@ function HeroCheckCard({
             type="text"
             placeholder="123 S Sample Ave, La Grange IL"
             value={address}
-            onChange={(e) => setAddress(e.target.value)}
+            onChange={(e) => {
+              invalidatePending();
+              setAddress(e.target.value);
+            }}
             className="ot-input"
           />
           {/* "automatically" is now conditional, and says so. Where a building
@@ -561,7 +613,7 @@ function HeroCheckCard({
                   type="button"
                   disabled={loading}
                   className="ot-check-candidate"
-                  onClick={() => runCheck(candidate.pin.replace(/\D/g, ""))}
+                  onClick={() => runCheck(candidate.pin.replace(/\D/g, ""), candidate.address)}
                 >
                   <span className="ot-check-candidate-addr">
                     {[candidate.address, candidate.unit ? `Unit ${candidate.unit}` : null]
@@ -619,8 +671,7 @@ function HeroCheckCard({
         onClick={() => {
           // A parcel list belongs to the address that raised it; it must not
           // survive into PIN mode or back into an address that may have changed.
-          setCandidates([]);
-          setCandidateTotal(0);
+          invalidatePending();
           setMode(mode === "pin" ? "address" : "pin");
         }}
       >
@@ -661,8 +712,8 @@ function HeroCheckResult({
   // for an official property record, and a signed eligibility policy. This used
   // to be `overpayPerYear > 0 && windowStatus === "open"`, both of which the
   // client derived for itself from values it had defaulted.
-  const canOffer = result.outcome?.allowCheckout === true;
-  const projection = showFigures ? result.overpayPerYear : null;
+  const canOffer = !result.preview && result.outcome?.allowCheckout === true && result.windowCheckoutAllowed === true;
+
   return (
     <div className="ot-check-card ot-check-result">
       <div className="ot-result-head">
@@ -690,28 +741,26 @@ function HeroCheckResult({
         <div className="ot-result-savings-label">
           {result.outcome?.headline ?? "We could not complete this check."}
         </div>
-        {projection !== null && (
-          <>
-            <div className="ot-result-savings-amount">
-              {fmtUSD(projection)}
-              <span>/yr</span>
-            </div>
-            {result.overpay3Year !== null && (
-              <div className="ot-result-savings-3yr">
-                ≈ {fmtUSD(result.overpay3Year)} over the 3-year cycle
-              </div>
-            )}
-          </>
-        )}
+
       </div>
+      {result.outcome?.reason === "no_comparables" && (
+        <p role="note">Check the property class and building details on your assessment notice against the Assessor’s record.</p>
+      )}
+      {result.outcome?.reason === "property_class_unsupported" && (
+        <p role="note">This check does not cover the property class on file. Confirm the class on your assessment notice before using the county’s appeal resources.</p>
+      )}
       {result.comparisonBrief && result.outcome?.code === "insufficient_evidence" && (
         <div className="ot-result-altline" role="note" data-testid="free-comparison-no-conclusion">
           {FREE_COMPARISON_NO_CONCLUSION_TEXT}
         </div>
       )}
+      {result.comparisonBrief && result.outcome?.reason === "no_comparable_level" && (
+        <p role="note">Compare your assessed value per square foot with the median below, then check the building area against your notice. A difference alone does not establish overassessment or tax savings.</p>
+      )}
       {result.preview && <div className="ot-result-sample-strip">SAMPLE DATA</div>}
       {result.comparisonUnavailable && (
         <div className="ot-result-altline" role="note" data-testid="free-comparison-unavailable">
+          {result.insufficientComparisonMinimum === 3 && 'Fewer than 3 properties met the comparison rules. '}
           {FREE_COMPARISON_UNAVAILABLE_TEXT}
         </div>
       )}
@@ -734,6 +783,9 @@ function HeroCheckResult({
               </div>
               <div className="ot-result-row ot-result-row-emph">
                 <span className="ot-result-row-key">{result.comparisonBrief.median}</span>
+              </div>
+              <div className="ot-result-row">
+                <span className="ot-result-row-key">{result.comparisonBrief.difference}</span>
               </div>
               <div className="ot-result-altline" role="note">{result.comparisonBrief.adequacy}</div>
               <div className="ot-result-altline" role="note">{result.comparisonBrief.adequacyGloss}</div>
@@ -784,6 +836,10 @@ function HeroCheckResult({
         status={result.windowStatus}
       />
 
+      {!result.preview && result.source === 'Cook County Open Data' && (result.comparisonBrief || result.comparisonUnavailable) && (
+        <KeepCheck brief={result.comparisonBrief} shortfall={result.insufficientComparisonMinimum === 3} provenance={result.comparisonProvenance} pins={result.comparablePins} />
+      )}
+      {!result.preview && !canOffer && <FollowupSignup result={result} />}
       {canOffer ? (
         <>
           {/* One option, because one is offered. The Done-For-You and
@@ -791,9 +847,10 @@ function HeroCheckResult({
               presented as a choice is still an offer. BL-F3 requires CC-10
               wherever $69 appears, so it renders directly beneath the price. */}
           <div className="ot-result-tier-actions" aria-label="Filing options">
-            <a href="/checkout?plan=diy" className="ot-cta ot-cta-block ot-result-tier-cta">{neutralReport ? `${NEUTRAL_REPORT_NAME} ${NEUTRAL_REPORT_PRICE}` : "DIY Appeal Packet $69"}</a>
+            <a href="/checkout?plan=diy" className="ot-cta ot-cta-block ot-result-tier-cta">{NEUTRAL_REPORT_NAME} {NEUTRAL_REPORT_PRICE}</a>
           </div>
-          <div className="ot-result-altline">{neutralReport ? NEUTRAL_REPORT_LIMITS : CC_10}</div>
+          <div className="ot-result-altline">{NEUTRAL_REPORT_LIMITS}</div>
+          <div className="ot-result-altline">You can file on your own with the county at no cost. <a href="https://www.cookcountyassessoril.gov/assessment-calendar-and-deadlines" target="_blank" rel="noopener noreferrer">Confirm your own filing deadline with the county</a>.</div>
         </>
       ) : (
         <div className="ot-result-altline" role="status">
@@ -810,7 +867,7 @@ function HeroCheckResult({
           own with the county at no cost.
         </div>
       )}
-      {!result.preview && (
+      {!result.preview && canOffer && (
         <FollowupSignup result={result} />
       )}
     </div>
@@ -819,15 +876,15 @@ function HeroCheckResult({
 
 function FollowupSignup({ result }: { result: Result }) {
   const [email, setEmail] = useState("");
-  const [phone, setPhone] = useState("");
+
   const [emailConsent, setEmailConsent] = useState(false);
-  const [smsConsent, setSmsConsent] = useState(false);
+
   const [status, setStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [message, setMessage] = useState("");
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (!emailConsent || status === "saving") return;
+    if (!emailConsent || !email.trim() || status !== "idle" && status !== "error") return;
     setStatus("saving");
     setMessage("");
     const response = await fetch("/api/followups/enroll", {
@@ -835,22 +892,20 @@ function FollowupSignup({ result }: { result: Result }) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         email,
-        phone,
         emailConsent,
-        smsConsent,
+        smsConsent: false,
         township: result.township,
-        propertyAddress: result.address,
-        potentialSavings: result.overpayPerYear,
+
       }),
     }).catch(() => null);
     const data = await response?.json().catch(() => null);
-    if (!response?.ok) {
+    if (!response?.ok || data?.ok !== true || data?.status !== "received") {
       setStatus("error");
-      setMessage(data?.error ?? "We couldn't save your reminder preference. Please try again.");
+      setMessage("We could not confirm your preference. Check the county calendar for dates.");
       return;
     }
     setStatus("saved");
-    setMessage("You're enrolled. You can unsubscribe from any email.");
+    setMessage("Request received. Any existing opt-out remains in place. No deadline reminder is scheduled.");
   }
 
   if (status === "saved") {
@@ -859,29 +914,19 @@ function FollowupSignup({ result }: { result: Result }) {
 
   return (
     <form onSubmit={submit} className="ot-result-followup" aria-label="Free check follow-up reminders">
-      <strong>Want help remembering what comes next?</strong>
-      <p>Optional reminders about this free check and the current township filing window.</p>
+      <strong>Want updates{result.township ? ` for ${result.township}` : " about your check"}?</strong>
+      <p>Automated emails are paused. Save your preference for future updates. No deadline reminder is scheduled. <a href="https://www.cookcountyassessoril.gov/assessment-calendar-and-deadlines" target="_blank" rel="noopener noreferrer">Check the county calendar now</a>.</p>
       <label className="ot-field">
         <span className="ot-field-label">Email</span>
         <input className="ot-input" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" />
       </label>
       <label className="ot-followup-consent">
         <input type="checkbox" checked={emailConsent} onChange={(e) => setEmailConsent(e.target.checked)} />
-        <span>Email me this result and a short follow-up sequence. Consent is optional and not required to use the free check.</span>
+        <span>Email me a short follow-up sequence about this check when available. Consent is optional and not required to use the free check.</span>
       </label>
-      <label className="ot-followup-consent">
-        <input type="checkbox" checked={smsConsent} onChange={(e) => setSmsConsent(e.target.checked)} />
-        <span>Also text me one deadline reminder. Message and data rates may apply. Reply STOP to opt out.</span>
-      </label>
-      {smsConsent && (
-        <label className="ot-field">
-          <span className="ot-field-label">Mobile number</span>
-          <input className="ot-input" type="tel" required value={phone} onChange={(e) => setPhone(e.target.value)} autoComplete="tel" placeholder="(312) 555-0123" />
-        </label>
-      )}
       {message && <div className="ot-result-altline" role="alert">{message}</div>}
-      <button className="ot-cta ot-cta-block" type="submit" disabled={!emailConsent || status === "saving"}>
-        {status === "saving" ? "Saving…" : "Send my reminders"}
+      <button className="ot-cta ot-cta-block" type="submit" disabled={!email.trim() || !emailConsent || status === "saving"}>
+        {status === "saving" ? "Saving…" : "Save my preference"}
       </button>
     </form>
   );
@@ -1678,9 +1723,21 @@ function HeroPreviewCard() {
 export default function HomePage({ neutralReport = false }: { neutralReport?: boolean }) {
   const [result, setResult] = useState<Result | null>(null);
   const [checkError, setCheckError] = useState("");
+  const [attempted, setAttempted] = useState(false);
+  const markAttempted = useCallback(() => setAttempted(true), []);
+  const suppressSamples = attempted || result !== null || checkError !== "";
 
   useEffect(() => {
+    function handleIntent(event: Event) {
+      const detail = (event as CustomEvent).detail;
+      if (detail?.attempted) setAttempted(true);
+      if (detail?.surface === "sticky") {
+        setResult(null);
+        setCheckError("");
+      }
+    }
     function handleStickyResult(event: Event) {
+      setAttempted(true);
       const detail = (event as CustomEvent<{ result?: RawCheckResult; preview?: boolean; submittedInput?: string; error?: string }>).detail;
       if (detail?.error) {
         setResult(null);
@@ -1691,7 +1748,11 @@ export default function HomePage({ neutralReport = false }: { neutralReport?: bo
       setResult(normalizeCheckResult(detail?.result, Boolean(detail?.preview ?? true), detail?.submittedInput ?? ""));
     }
     window.addEventListener(FREE_CHECK_RESULT_EVENT, handleStickyResult);
-    return () => window.removeEventListener(FREE_CHECK_RESULT_EVENT, handleStickyResult);
+    window.addEventListener("ot:free-check-intent", handleIntent);
+    return () => {
+      window.removeEventListener(FREE_CHECK_RESULT_EVENT, handleStickyResult);
+      window.removeEventListener("ot:free-check-intent", handleIntent);
+    };
   }, []);
 
   return (
@@ -1705,14 +1766,18 @@ export default function HomePage({ neutralReport = false }: { neutralReport?: bo
             <HeroNarrative neutralReport={neutralReport} />
           </div>
           <div className="ot-hero-r ot-hero-r-stack">
-            <HeroCheckCard result={result} error={checkError} onResult={setResult} onError={setCheckError} neutralReport={neutralReport} />
-            <HeroPreviewCard />
+            <HeroCheckCard result={result} error={checkError} onResult={setResult} onError={setCheckError} onAttempt={markAttempted} neutralReport={neutralReport} />
+            {!suppressSamples && <HeroPreviewCard />}
           </div>
         </div>
       </section>
 
       <HeatmapHero neutralReport={neutralReport} />
-      <SampleReportSection neutralReport={neutralReport} />
+      {suppressSamples ? (
+        <section id="sample-report" data-sample-suppressed="true" className="ot-sample-suppressed-note">
+          The illustrative sample report is hidden while you check your own property, so its figures can&apos;t be mistaken for yours.
+        </section>
+      ) : <SampleReportSection neutralReport={neutralReport} />}
       <SpecificityBar neutralReport={neutralReport} />
       <MethodologyCard neutralReport={neutralReport} />
       <Testimonials neutralReport={neutralReport} />

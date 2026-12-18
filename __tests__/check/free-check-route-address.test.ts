@@ -82,6 +82,51 @@ afterAll(() => {
 
 beforeEach(() => jest.clearAllMocks())
 
+it('distinguishes duplicate index labels with exact year/PIN evidence and requires a fresh REAR choice',async()=>{
+ const original=global.fetch
+ const labels=['1234 N SAMPLE ST REAR','1234 N SAMPLE ST']
+ const rows=labels.map((prop_address_full,i)=>({pin:pinAt(i+1),year:'2026',prop_address_full,prop_address_city_name:'CHICAGO',prop_address_state:'IL'}))
+ global.fetch=jest.fn().mockImplementation(async()=>new Response(JSON.stringify([...rows].reverse()),{status:200}))
+ try {
+  cookCounty.searchPropertiesByAddress.mockResolvedValue({success:true,data:[searchRow({pin:pinAt(1)}),searchRow({pin:pinAt(2)})]})
+  cookCounty.getPropertyByPIN.mockResolvedValue({success:true,data:propertyRecord({address:labels[0]})})
+  const first=await POST(req({address:SUBJECT_ADDRESS}))
+  expect(first.status).toBe(409)
+  expect((await first.json()).candidates.map((c:{address:string})=>c.address)).toContain(labels[0])
+  const input={address:SUBJECT_ADDRESS,selectedPin:pinAt(1)}
+  expect((await POST(req(input))).status).toBe(409)
+  expect(cookCounty.getPropertyByPIN).not.toHaveBeenCalled()
+  expect((await POST(req({...input,selectedAddress:labels[0]}))).status).toBe(200)
+  rows[0].year='2025'
+  expect((await POST(req({...input,selectedAddress:labels[0]}))).status).toBe(409)
+  expect(cookCounty.getPropertyByPIN).toHaveBeenCalledTimes(1)
+ }finally{global.fetch=original}
+})
+it('preserves REAR in the offered address and requires explicit selection', async () => {
+  cookCounty.searchPropertiesByAddress.mockResolvedValue({success:true,data:[
+    searchRow({pin:pinAt(1),property_address:'1234 N SAMPLE ST REAR'}),
+    searchRow({pin:pinAt(2)}),
+  ]})
+  const response=await POST(req({address:SUBJECT_ADDRESS}))
+  const body=await response.json()
+  expect(response.status).toBe(409)
+  expect(body.code).toBe('ADDRESS_AMBIGUOUS')
+  expect(body.candidates.map((c: {address:string})=>c.address)).toContain('1234 N SAMPLE ST REAR')
+  expect(cookCounty.getPropertyByPIN).not.toHaveBeenCalled()
+  expect(comparison.readFreeComparison).not.toHaveBeenCalled()
+})
+
+it('does not retry a selected index PIN when retrieval adds REAR', async () => {
+  cookCounty.searchPropertiesByAddress.mockResolvedValue({success:true,data:[searchRow({pin:pinAt(1)}),searchRow({pin:pinAt(2)})]})
+  cookCounty.getPropertyByPIN.mockResolvedValue({success:true,data:propertyRecord({address:'1234 N SAMPLE ST REAR'})})
+  const response=await POST(req({address:SUBJECT_ADDRESS,selectedPin:pinAt(1)}))
+  expect(response.status).toBe(409)
+  expect((await response.json()).code).toBe('ADDRESS_EVIDENCE_MISMATCH')
+  expect(cookCounty.getPropertyByPIN).toHaveBeenCalledTimes(1)
+  expect(cookCounty.getPropertyByPIN).toHaveBeenCalledWith(pinAt(1))
+  expect(comparison.readFreeComparison).not.toHaveBeenCalled()
+})
+
 const SUBJECT_ADDRESS = "1234 N Sample St, Chicago IL 60600"
 const pinAt = (n: number) => `1806214${String(n).padStart(3, "0")}0000`
 
@@ -240,8 +285,10 @@ describe("address lookup — the widened query and the ranker", () => {
     const res = await POST(req({ address: SUBJECT_ADDRESS, city: "Chcago" }))
     const body = await res.json()
 
-    expect(res.status).toBe(200)
-    expect(body.success).toBe(true)
+    // A relaxed query is discovery, not authority to change the requested city.
+    expect(res.status).toBe(409)
+    expect(body.code).toBe("ADDRESS_EVIDENCE_MISMATCH")
+    expect(comparison.readFreeComparison).not.toHaveBeenCalled()
     expect(cookCounty.searchPropertiesByAddress).toHaveBeenNthCalledWith(
       1,
       "1234 N SAMPLE ST",

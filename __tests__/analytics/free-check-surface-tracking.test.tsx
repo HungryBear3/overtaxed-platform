@@ -99,6 +99,7 @@ describe("free-check funnel across both surfaces", () => {
 
   describe("/check page", () => {
     function submitPin(value = "16012160010000") {
+      if (!screen.queryByLabelText(/Cook County PIN/i)) fireEvent.click(screen.getByRole("button", { name: /I have my PIN/i }))
       fireEvent.change(screen.getByLabelText(/Cook County PIN/i), { target: { value } })
       fireEvent.click(screen.getByRole("button", { name: /check my assessment/i }))
     }

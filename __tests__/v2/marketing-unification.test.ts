@@ -269,7 +269,7 @@ describe("OT v2 marketing — home hero preview card", () => {
 
   it("keeps the conversion form first in the hero right column and the labeled sample beside it above the fold", () => {
     expect(src).toMatch(
-      /<div className="ot-hero-r ot-hero-r-stack">\s*<HeroCheckCard[^>]*\/>\s*<HeroPreviewCard\s*\/>/,
+      /<div className="ot-hero-r ot-hero-r-stack">\s*<HeroCheckCard[^>]*\/>\s*\{!suppressSamples && <HeroPreviewCard\s*\/>\}/,
     );
   });
 });

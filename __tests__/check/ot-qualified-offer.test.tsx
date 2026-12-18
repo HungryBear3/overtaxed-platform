@@ -1,0 +1,89 @@
+/** @jest-environment jsdom */
+// Offline synthetic UI integration, NOT signed policy, live county or payment proof.
+import React from 'react'
+import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react'
+import HomePage from '@/components/ot-design/HomePage'
+import { FreeCheckResult, type Result } from '@/components/check/FreeCheckResult'
+import { canonicalFreeCheckOutcome } from '@/lib/free-check-outcome-contract'
+import { CC_02 } from '@/lib/copy/canonical'
+import { NEUTRAL_REPORT_NAME, NEUTRAL_REPORT_LIMITS } from '@/lib/copy/neutral-report'
+
+const open = { township: 'Lake View', status: 'open', openDate: '2026-09-01', closeDate: '2026-09-30', filingUrl: 'https://www.cookcountyassessoril.gov/online-appeals', note: null, pendingReason: null, showDates: true, allowCheckout: true, allowDeadlineCta: true, allowReminderSignup: false }
+function fixture(patch: Record<string, unknown> = {}): Result {
+  return {
+    success: true, disclosure: CC_02,
+    outcome: canonicalFreeCheckOutcome('supportive', null),
+    subject: { pin: '14-00-000-000-0050', address: '1234 N SAMPLE ST', city: 'CHICAGO', zipCode: '60600', township: 'Lake View', neighborhoodCode: '73012', taxYear: 2026, assessedTotalValue: 30000, marketValue: null },
+    compCount: 3,
+    comps: ['0010','0020','0030'].map(suffix => ({ pin: `14-00-000-000-${suffix}`, address: `${suffix} N SAMPLE ST`, city: 'CHICAGO', assessedValue: 24000, squareFeet: 1500, marketValue: null, yearBuilt: 1950, propertyClass: '203' })),
+    sharedMetric: { version: 'ot-shared-metric/v1', metric: 'MEDIAN_ASSESSED_PER_BUILDING_SQFT', unit: 'ASSESSED_USD_CENTS_PER_BUILDING_SQFT', cohortRule: 'FREE_ELIGIBLE_POOL_MATCH_V1', stage: 'mailed', taxYear: 2026, subjectExcluded: true, subjectAssessedCentsPerBuildingSqft: 2000, subjectAssessedTotalCents: 3000000, comparableMedian: { unit: 'ASSESSED_USD_CENTS_PER_BUILDING_SQFT', status: 'COMPUTED', value: 1600, count: 3, minimumCount: 3 }, sampleAdequacy: 'NOT_QUALIFIED', claims: 'ASSESSED_VALUES_ONLY_NO_MARKET_VALUE_NO_SAVINGS' },
+    comparisonEvidence: { selectionRuleId: 'synthetic-rule', stage: 'mailed', taxYear: 2026, candidateCount: 9, candidateAcceptedCount: 3, candidateRejectedByReason: {}, candidateExcludedCount: 0, candidateExcludedByReason: {}, candidatePoolSha256: '0'.repeat(64), poolDispositionsSha256: '0'.repeat(64), sourceDatasetIds: [], sourceResponseCount: 12, collectorProtections: [], retrievedAt: '2026-09-15T15:00:00.000Z', upstreamAtomicGuarantee: 'NOT_ESTABLISHED' },
+    avgComparableAssessedValue: null, equityRatio: null, targetEquityRatio: 10, avgCompEquityRatio: null, assessmentGap: null, potentialOverpaymentPerYear: null, potentialOverpayment3Year: null, appealArgumentText: null, appealWindowStatus: open, propertyCharacteristics: null, source: 'Cook County Open Data', ...patch,
+  } as unknown as Result
+}
+async function home(result: Result) {
+  global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => result })
+  render(<HomePage neutralReport />)
+  fireEvent.change(screen.getAllByPlaceholderText('123 S Sample Ave, La Grange IL')[1], { target: { value: '1234 N Sample St, Chicago IL 60600' } })
+  fireEvent.click(screen.getByRole('button', { name: /check my assessment/i }))
+  await waitFor(() => expect(document.querySelector('.ot-check-result')).not.toBeNull())
+  return document.querySelector('.ot-check-result') as HTMLElement
+}
+function expectDisclosure(panel: HTMLElement) {
+  expect(panel.textContent).toContain(CC_02)
+  expect(panel.textContent).toContain('Your assessed value per building sq ft: $20.00')
+  expect(panel.textContent).toContain('Comparable median (3 properties, you excluded): $16.00')
+  expect(panel.textContent).toContain('+25.0%')
+  expect(panel.textContent).toContain('3 of 9 parcels in the neighborhood pool met the selection rule')
+  expect(panel.textContent).toContain('Assessed values only, not market value or savings')
+}
+function expectNoOffer(panel: HTMLElement) {
+  expect(panel.querySelectorAll('a[href^="/checkout"],a[href^="/auth/signup"],a[href="/pricing"]')).toHaveLength(0)
+}
+beforeEach(() => { Object.defineProperty(window, 'scrollTo', { value: jest.fn(), writable: true }); sessionStorage.clear() })
+afterEach(() => { cleanup(); jest.restoreAllMocks() })
+
+describe('OT qualified offer: offline synthetic component integration', () => {
+  test('qualified canonical verified-open homepage offers neutral $69 with math/source disclosure', async () => {
+    const panel = await home(fixture())
+    expectDisclosure(panel)
+    expect(panel.querySelector('a[href="/checkout?plan=diy"]')?.textContent).toBe(`${NEUTRAL_REPORT_NAME} $69`)
+    expect(panel.textContent).toContain(NEUTRAL_REPORT_LIMITS)
+    expect(panel.textContent).not.toMatch(/DIY Appeal Packet|Start Your Appeal|estimated savings/i)
+    expect(panel.querySelector('a[href^="https://www.cookcountyassessoril.gov/"]')).not.toBeNull()
+  })
+  test('qualified homepage keeps the county free-filing alternative explicit', async () => {
+    const panel = await home(fixture())
+    expect(panel.querySelector('a[href^="https://www.cookcountyassessoril.gov/"]')).not.toBeNull()
+    expect(panel.textContent).toMatch(/at no cost|filing route is free|file[^.]*for free/i)
+  })
+  test('qualified /check surface offers the same neutral $69 report (acceptance, not characterization)', () => {
+    const { container } = render(<FreeCheckResult result={fixture()} />)
+    expectDisclosure(container)
+    expect(container.querySelector('a[href="/checkout?plan=diy"]')?.textContent).toBe(`${NEUTRAL_REPORT_NAME} $69`)
+    expect(container.textContent).toContain(NEUTRAL_REPORT_LIMITS)
+  })
+  const withheld = [
+    ['inconclusive', canonicalFreeCheckOutcome('insufficient_evidence', 'no_comparable_level')],
+    ['unknown window', canonicalFreeCheckOutcome('supportive', 'window_unverified')],
+    ['unsigned policy', canonicalFreeCheckOutcome('insufficient_evidence', 'eligibility_policy_unsigned')],
+    ['no outcome', null],
+  ] as const
+  test.each(withheld)('%s stays withheld on both mounted result surfaces', async (_label, outcome) => {
+    const result = fixture({ outcome })
+    const panel = await home(result)
+    expectNoOffer(panel)
+    expect(panel.querySelector('a[href^="https://www.cookcountyassessoril.gov/"]')).not.toBeNull()
+    cleanup()
+    const { container } = render(<FreeCheckResult result={result} />)
+    expectNoOffer(container)
+    expect(container.querySelector('a[href^="https://www.cookcountyassessoril.gov/"]')).not.toBeNull()
+  })
+  test('contradictory qualified outcome plus unknown window fails closed on homepage', async () => {
+    expectNoOffer(await home(fixture({ appealWindowStatus: { ...open, status: 'unknown', pendingReason: 'unverified', showDates: false, allowCheckout: false, allowDeadlineCta: false } })))
+  })
+  test('contradictory qualified outcome plus unknown window fails closed on /check', () => {
+    const { container } = render(<FreeCheckResult result={fixture({ appealWindowStatus: { ...open, status: 'unknown', pendingReason: 'unverified', showDates: false, allowCheckout: false, allowDeadlineCta: false } })} />)
+    expectNoOffer(container)
+  })
+})

@@ -15,6 +15,7 @@
  * Address lookups can answer 409 `ADDRESS_AMBIGUOUS` with public-record
  * candidate fragments; the caller re-posts the same address with `selectedPin`.
  */
+import { parcelLabels } from "@/lib/free-check-parcel-labels"
 import { recordFreeCheckCompletion } from "@/lib/analytics/free-check-measurement"
 import { classifyFreeCheckInternalTest } from "@/lib/analytics/free-check-internal-test"
 import { NextRequest, NextResponse } from "next/server"
@@ -28,7 +29,7 @@ import {
   PROPERTY_LOOKUP_UNAVAILABLE,
 } from "@/lib/cook-county"
 import type { PropertyData } from "@/lib/cook-county"
-import { NON_DIRECTIONAL_RULE_ID } from "@/lib/fulfillment/t2-comparables"
+import { NON_DIRECTIONAL_RULE_ID, RULE15_REQUIRED_MINIMUM } from "@/lib/fulfillment/t2-comparables"
 import { readFreeComparison } from "@/lib/fulfillment-runtime/free-comparison"
 import { rateLimit, getClientIdentifier } from "@/lib/rate-limit"
 import {
@@ -55,14 +56,14 @@ import {
   marketingGateReason,
 } from "@/lib/marketing/preview-gate"
 
-export const maxDuration = 25
+export const maxDuration = 45
 
 /**
  * The share of `maxDuration` the county comparison may spend, counted from the
  * start of the request. The rest is for the measurement write and the response,
  * so a slow read refuses instead of being killed mid-answer.
  */
-const COMPARISON_BUDGET_MS = 22_000
+const COMPARISON_BUDGET_MS = 40_000
 
 /**
  * Static sample returned to clients in preview/dev/test. Shaped to match
@@ -403,7 +404,7 @@ export async function POST(req: NextRequest) {
         .map((row) => candidateFromRow(row))
         .filter((row): row is AddressCandidateRecord => row !== null)
 
-      const resolution = resolveAddressCandidates(parsed, candidates, {
+      const resolution = resolveAddressCandidates(parsed, await parcelLabels(candidates), {
         maxCandidates: ADDRESS_CANDIDATE_OFFER_LIMIT,
       })
 
@@ -458,6 +459,8 @@ export async function POST(req: NextRequest) {
         return selectionRequired(
           "That PIN is not one of the matches for this address. Choose one of the listed properties."
         )
+      } else if (picked && (picked.locationQualifier || body.selectedAddress !== undefined) && body.selectedAddress !== picked.address) {
+        return selectionRequired("The county address label changed. Check the PIN and any REAR designation before choosing again.")
       } else if (picked) {
         chosen = picked
       } else if (resolution.kind === "ambiguous") {
@@ -551,7 +554,7 @@ export async function POST(req: NextRequest) {
           compCount: 0,
         }),
       })
-      const measurement = await recordFreeCheckCompletion({ body, outcome: noValueOutcome, windowStatus: noValueWindow.status, preview: excludeFromMeasurement, internalTest })
+      const measurement = await recordFreeCheckCompletion({ body, outcome: noValueOutcome, resolvedTownship: propertyData.township, windowStatus: noValueWindow.status, preview: excludeFromMeasurement, internalTest })
       return NextResponse.json({
         success: true,
         measurement,
@@ -625,6 +628,14 @@ export async function POST(req: NextRequest) {
     })
     // The blocker is a bounded name. No PIN or address reaches a log line here.
     if (!comparisonRead.ok) console.warn("[free-check] comparison unavailable:", comparisonRead.blocker)
+    // A failed transport is not a completed comparison or an eligibility decision.
+    if (!comparisonRead.ok && ["NEUTRAL_RAW_SOURCE_UNAVAILABLE", "FREE_COMPARISON_FAILED"].includes(comparisonRead.blocker)) {
+      return NextResponse.json({
+        code: "COMPARISON_UNAVAILABLE",
+        retryable: true,
+        error: "We found your property, but couldn’t finish loading the county comparison. Please try again in a few minutes. This isn’t a finding about your assessment.",
+      }, { status: 503 })
+    }
     const comparison = comparisonRead.ok ? comparisonRead.comparison : null
 
     // ── No overpayment estimate is computed ──────────────────────────────────
@@ -676,7 +687,7 @@ export async function POST(req: NextRequest) {
     // evidence" over a comparison that was sitting complete in the response.
     const released = outcome.showRecordComparison ? comparison : null
 
-    const measurement = await recordFreeCheckCompletion({ body, outcome, windowStatus: appealWindowStatus.status, preview: excludeFromMeasurement, internalTest })
+    const measurement = await recordFreeCheckCompletion({ body, outcome, resolvedTownship: township, windowStatus: appealWindowStatus.status, preview: excludeFromMeasurement, internalTest })
     return NextResponse.json({
       success: true,
       measurement,
@@ -702,6 +713,7 @@ export async function POST(req: NextRequest) {
         marketValue: null,
       })),
       sharedMetric: released?.sharedMetric ?? null,
+      ...(!comparisonRead.ok && comparisonRead.blocker === 'INSUFFICIENT_COMPARABLES' ? {insufficientComparisonMinimum: RULE15_REQUIRED_MINIMUM} : {}),
       comparisonEvidence: released?.comparisonEvidence ?? null,
       // Gone with the mean and the times-ten market value they were computed
       // from. Still sent as null so the `Result` shape every surface reads holds.

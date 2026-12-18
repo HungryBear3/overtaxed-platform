@@ -180,13 +180,8 @@ describe("free-check result rendering", () => {
       expect(text).not.toMatch(/\$42,500/)
       expect(text).not.toMatch(/Comparable properties \(/)
     }
-    if (outcome.allowCheckout) {
-      expect(container.querySelectorAll('a[href^="/auth/signup"]').length).toBeGreaterThan(0)
-      expect(container.querySelectorAll('a[href^="/pricing"]').length).toBeGreaterThan(0)
-    } else {
-      expect(container.querySelectorAll('a[href^="/auth/signup"]')).toHaveLength(0)
-      expect(container.querySelectorAll('a[href^="/pricing"]')).toHaveLength(0)
-    }
+    // buildResult has no verified window. Even an otherwise supportive outcome stays closed.
+    expect(container.querySelectorAll('a[href^="/auth/signup"],a[href^="/pricing"],a[href^="/checkout"]')).toHaveLength(0)
   })
 
   it.each(DENIED_OUTCOMES)("fails closed on hostile payload %s", (_label, outcome) => {

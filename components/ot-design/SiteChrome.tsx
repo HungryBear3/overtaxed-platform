@@ -1,7 +1,9 @@
 "use client";
+import { CheckWaiting } from "@/components/check/CheckWaiting";
+import { useCheckRequest } from "@/components/check/useCheckRequest";
 import { freeCheckMeasurementRequestFields } from "@/lib/analytics/free-check-measurement-client";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { buildTickerItems, TICKER_STANDING_ITEM, TOWNSHIPS } from "@/lib/townships";
 import { CC_12, CC_18 } from "@/lib/copy/canonical";
 import { NEUTRAL_REPORT_LIMITS, NEUTRAL_REPORT_NAME } from "@/lib/copy/neutral-report";
@@ -310,8 +312,23 @@ export function StatusChip() {
 export function StickyAddressBar() {
   const [visible, setVisible] = useState(false);
   const [addr, setAddr] = useState("");
-  const [loading, setLoading] = useState(false);
+  const { loading, begin, cancel, isPending } = useCheckRequest();
   const [inlineError, setInlineError] = useState("");
+  const requestSeq = useRef(0);
+
+  useEffect(() => {
+    const invalidate = (event: Event) => {
+      if ((event as CustomEvent).detail?.surface === "sticky") return;
+      requestSeq.current += 1;
+      cancel();
+      setInlineError("");
+    };
+    window.addEventListener("ot:free-check-intent", invalidate);
+    return () => {
+      requestSeq.current += 1;
+      window.removeEventListener("ot:free-check-intent", invalidate);
+    };
+  }, [cancel]);
 
   useEffect(() => {
     const target = document.getElementById("hero-check");
@@ -329,9 +346,13 @@ export function StickyAddressBar() {
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (loading || !addr.trim()) return;
+    if (isPending() || !addr.trim()) return;
+    const request = begin();
+    if (!request) return;
+    const seq = ++requestSeq.current;
+    window.dispatchEvent(new CustomEvent("ot:free-check-intent", { detail: { surface: "sticky", attempted: true } }));
     setInlineError("");
-    setLoading(true);
+
     // The sticky bar is a third entry point into the same route, so it counts
     // its own start. The homepage listener that renders the dispatched result
     // deliberately counts nothing — instrumenting there instead would also
@@ -343,8 +364,10 @@ export function StickyAddressBar() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...freeCheckMeasurementRequestFields(), address: addr, mode: "address" }),
+        signal: request.signal,
       });
       const data = await res.json().catch(() => null);
+      if (seq !== requestSeq.current || !request.isCurrent()) return;
       if (res.ok === false) {
         const message = data?.error ?? "We couldn't find a Cook County property for that address. Try your 14-digit PIN instead.";
         setInlineError(message);
@@ -369,19 +392,21 @@ export function StickyAddressBar() {
         }));
       }
     } catch {
+      if (seq !== requestSeq.current || !request.isCurrent()) return;
       const message = "We couldn't complete the lookup. Please try again, or enter your 14-digit PIN.";
       setInlineError(message);
       window.dispatchEvent(new CustomEvent("ot:free-check-result", {
         detail: { error: message, submittedInput: addr.trim() },
       }));
-    }
+    } finally { request.finish(); }
+    if (seq !== requestSeq.current) return;
     // Scroll to hero-check after surfacing the same preview result as the main form.
     const el = document.getElementById("hero-check");
     if (el) {
       const y = el.getBoundingClientRect().top + window.scrollY - 64;
       window.scrollTo({ top: y, behavior: "smooth" });
     }
-    setLoading(false);
+
   }
 
   return (
@@ -402,12 +427,22 @@ export function StickyAddressBar() {
         </Link>
 
         <form className="ot-sticky-bar-form" onSubmit={handleSubmit}>
+          {loading && <CheckWaiting onCancel={() => {
+            requestSeq.current += 1; cancel(); setInlineError("");
+            window.dispatchEvent(new CustomEvent("ot:free-check-intent", { detail: { surface: "sticky" } }));
+          }} />}
           <input
             type="text"
             className="ot-sticky-bar-input"
             placeholder="123 S Sample Ave, La Grange IL"
             value={addr}
-            onChange={(e) => setAddr(e.target.value)}
+            onChange={(e) => {
+              requestSeq.current += 1;
+              cancel();
+              setInlineError("");
+              setAddr(e.target.value);
+              window.dispatchEvent(new CustomEvent("ot:free-check-intent", { detail: { surface: "sticky" } }));
+            }}
             aria-label="Property address"
             autoComplete="street-address"
           />
