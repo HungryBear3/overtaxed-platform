@@ -380,6 +380,8 @@ function lastCreatedMetadata(): Record<string, string> {
 }
 
 beforeEach(() => {
+  // Snapshot, token and provider fixture timestamps share a known calendar.
+  jest.useFakeTimers({ now: new Date("2026-11-06T18:00:00Z"), doNotFake: ["nextTick", "queueMicrotask", "hrtime", "performance", "setImmediate", "clearImmediate", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] })
   jest.clearAllMocks()
   state.orders.clear()
   state.stripeSessions.clear()
@@ -392,6 +394,8 @@ beforeEach(() => {
   mockPolicy.version = "test-policy-2026-08-19"
   armWindow()
 })
+
+afterEach(() => jest.useRealTimers())
 
 describe("server refuses unapproved acquisition codes", () => {
   it.each([
