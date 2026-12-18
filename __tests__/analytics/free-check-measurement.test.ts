@@ -32,6 +32,25 @@ beforeEach(() => {
 afterAll(() => {
   process.env = original;
 });
+it('adds only roster keys from the server, never body fields, with unknown distinct from closed',async()=>{
+ process.env.OT_TOWNSHIP_MEASUREMENT_V1='1';
+ try {
+  for(const [name,expected] of [['Oak Park Township','oak-park'],['LAKEVIEW','lake-view'],['Hyde Park','hyde-park'],['PRIVATE','unknown'],['__proto__','unknown'],['','unknown']]){
+   const data={...input,windowStatus:'unknown',resolvedTownship:name,body:{township:'Bloom',email:'PRIVATE',pin:'PRIVATE'}};
+   expect(await recordFreeCheckCompletion(data,db)).toBe('recorded');
+   const call=db.$executeRaw.mock.calls.at(-1)!;
+   expect(call[0].join('')).toContain('township_slug');expect(call.slice(-2)).toEqual(['unknown',expected]);
+   expect(JSON.stringify(call)).not.toMatch(/PRIVATE|Bloom|__proto__/);
+  }
+  for(const status of ['open','closed','upcoming']){
+   const data={...input,resolvedTownship:'Bloom',windowStatus:status,outcome:canonicalFreeCheckOutcome('insufficient_evidence','no_comparables')};
+   await recordFreeCheckCompletion(data,db);expect(db.$executeRaw.mock.calls.at(-1)!.slice(-2)).toEqual([status,'bloom']);
+  }
+  const count=db.$executeRaw.mock.calls.length;
+  await recordFreeCheckCompletion({...input,internalTest:true},db);await recordFreeCheckCompletion({...input,preview:true},db);
+  expect(db.$executeRaw.mock.calls).toHaveLength(count);
+ }finally{delete process.env.OT_TOWNSHIP_MEASUREMENT_V1}
+});
 it("default off makes no DB call; preview, sample and invalid outcomes excluded", async () => {
   delete process.env.OT_FREE_CHECK_MEASUREMENT_ENABLED;
   expect(await recordFreeCheckCompletion(input, db)).toBe("disabled");

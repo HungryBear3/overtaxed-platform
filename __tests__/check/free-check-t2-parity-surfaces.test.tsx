@@ -155,6 +155,7 @@ describe("jsdom: the homepage keeps the report's figures through normalization",
     expect(within(panel).queryByText("Your assessed value")).toBeNull()
     expect(text).toContain("Your assessed value per building sq ft: $20.00")
     expect(text).toContain("Comparable median (3 properties, you excluded): $16.00")
+    expect(text).toContain("Difference from comparable median assessed value per building sq ft (3 properties, you excluded): +25.0%")
     expect(text).toContain("Sample adequacy: NOT QUALIFIED. Assessed values only, not market value or savings.")
     expect(text).toContain("“NOT QUALIFIED” describes this data sample")
     expect(text).toContain("3 of 9 parcels in the neighborhood pool met the selection rule")
@@ -185,12 +186,28 @@ describe("jsdom: the homepage keeps the report's figures through normalization",
     expect(text).not.toContain("Assessment level")
   })
 
+  it('explains the minimum only for a confirmed shortfall on both surfaces',async()=>{
+    const renderResult = (payload: unknown) => render(<FreeCheckResult result={payload as Result} />).container
+    const short=unavailable({insufficientComparisonMinimum:3})
+    for(const el of [renderResult(short),await heroResult(short)])expect(el.textContent).toContain('Fewer than 3 properties met the comparison rules')
+    expect(renderResult(unavailable()).textContent).not.toContain('Fewer than 3')
+  })
+  it('offers a checklist and a self-reminder without requiring an email on either shortfall surface',async()=>{
+    const data=unavailable({insufficientComparisonMinimum:3});
+    const home=await heroResult(data);
+    for(const el of [home,render(<FreeCheckResult result={data as unknown as Result} />).container]){
+      expect(el.textContent).toMatch(/what to gather/i);expect(el.textContent).toMatch(/dated photos/i);
+      expect(el.textContent).toMatch(/condition issues/i);expect(el.textContent).toMatch(/recent appraisal/i);
+      expect(within(el).getByRole('button',{name:/calendar reminder/i})).toBeTruthy();
+    }
+  })
   it("says the comparison was withheld, and shows no figure, when the route refused", async () => {
     const panel = await heroResult(unavailable())
     const text = panel.textContent ?? ""
 
     expect(within(panel).getByTestId("free-comparison-unavailable")).toBeTruthy()
     expect(text).not.toContain("Comparable median (")
+    expect(text).not.toContain("Difference from comparable median")
     expect(text).not.toContain("Your assessed value")
     for (const pin of COMPARABLE_PINS) expect(text).not.toContain(pin)
   })
@@ -337,6 +354,7 @@ describe("jsdom: the /check session cache", () => {
     const container = await restore(available())
 
     await waitFor(() => expect(container.textContent).toContain("Comparable median (3 properties, you excluded): $16.00"))
+    expect(container.textContent).toContain("Difference from comparable median assessed value per building sq ft (3 properties, you excluded): +25.0%")
     for (const pin of COMPARABLE_PINS) expect(container.textContent).toContain(pin)
   })
 

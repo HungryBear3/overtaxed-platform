@@ -343,7 +343,8 @@ describe("controlled synthetic transport: refusals the frozen suite does not rea
     dateNow.mockRestore()
 
     expect(urls).toEqual([])
-    expect(body.sharedMetric).toBeNull()
+    expect(body.code).toBe("COMPARISON_UNAVAILABLE")
+    expect(body).not.toHaveProperty("sharedMetric")
   })
 })
 

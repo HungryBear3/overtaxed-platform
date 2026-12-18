@@ -12,6 +12,7 @@
  */
 jest.mock("server-only", () => ({}), { virtual: true })
 
+import { readFreePoolRuntime } from "@/lib/fulfillment-runtime/neutral-raw-gateway"
 import { candidatePoolSha256 } from "@/lib/fulfillment/t2-comparables"
 import { readFreeComparison } from "@/lib/fulfillment-runtime/free-comparison"
 import { COUNTY_DATASETS, parcelJoinRefusal } from "@/lib/fulfillment-runtime/t2-county-gateway"
@@ -286,4 +287,65 @@ describe("a damaged read of the same rows still refuses outright", () => {
     const { result } = await run(NO_CHARACTERISTICS)
     expect(JSON.stringify(result)).not.toMatch(/\d{14}/)
   })
+})
+
+it.each([[195,1],[390,2],[585,3]])("reads every chunk of a %i-parcel neighborhood without dropping or duplicating parcels", async (total, chunks) => {
+  const originals = { ...tables }
+  try {
+    for (const [id, rows] of Object.entries(originals)) {
+      tables[id] = ["1499","1599","1699"].slice(0,total / 195).flatMap(prefix => rows.map(row => ({...row, pin: String(row.pin).replace(/^1499/, prefix)})))
+    }
+    const { result, calls } = await run(fixture.subjectPin)
+    expect(result).toMatchObject({ok:true, comparison:{comparisonEvidence:{candidateCount:total}}})
+    expect(calls.filter(url=>url.includes("/resource/"+IDS.assessed))).toHaveLength(chunks)
+    if (result.ok) expect(result.comparison.sharedMetric.comparableMedian.value).toBeGreaterThan(0)
+  } finally {
+    Object.assign(tables, originals)
+  }
+})
+
+// Synthetic size boundaries based on the authentic subject's field shape.
+it.each([1, 249, 250, 251, 500, 501, 750, 751, 1000, 1001, 5000])("bounded 250-PIN partition covers %i parcels exactly once", async total => {
+  const originals = { ...tables }
+  try {
+    const pins = Array.from({ length: total }, (_, i) => String(18000000000000 + i))
+    for (const [id, rows] of Object.entries(originals)) {
+      const donor = rows.find(row => row.pin === fixture.subjectPin)!
+      tables[id] = pins.map(pin => ({ ...donor, pin }))
+    }
+    const { fetcher, calls } = county()
+    ;(globalThis as { fetch: unknown }).fetch = fetcher
+    const result = await readFreePoolRuntime({ propertyPin: pins[0] })
+    expect(result.ok).toBe(true)
+    if (result.ok) expect(result.read.pool.map(row => row.pin)).toEqual(pins)
+    for (const id of [IDS.assessed, IDS.addresses, IDS.characteristics]) {
+      const urls = calls.map(url => new URL(url)).filter(url => url.pathname === `/resource/${id}.json`)
+      expect(urls).toHaveLength(Math.ceil(total / 250))
+      const requested = urls.flatMap(url => [...url.searchParams.get('$where')!.matchAll(/'(\d{14})'/g)].map(m => m[1]))
+      expect(requested.sort()).toEqual(pins)
+      expect(Math.max(...urls.map(url => url.href.length))).toBeLessThan(8192)
+    }
+    expect(calls.filter(url => url.includes('/api/views/'))).toHaveLength(8)
+  } finally { Object.assign(tables, originals) }
+})
+
+it.each([500, 501])("retains full card pagination and terminal probe for %i card rows", async total => {
+  const originals = { ...tables }
+  try {
+    const pins = Array.from({ length: 250 }, (_, i) => String(18000000000000 + i))
+    for (const [id, rows] of Object.entries(originals)) {
+      const donor = rows.find(row => row.pin === fixture.subjectPin)!
+      tables[id] = pins.map(pin => ({ ...donor, pin }))
+    }
+    tables[IDS.characteristics] = tables[IDS.characteristics].flatMap((row, i) =>
+      Array.from({ length: total === 501 && i === 249 ? 3 : 2 }, (_, j) => ({ ...row, card: String(j + 1), pin_num_cards: '2' })))
+    const { fetcher, calls } = county()
+    ;(globalThis as { fetch: unknown }).fetch = fetcher
+    const result = await readFreePoolRuntime({ propertyPin: pins[0] })
+    expect(result.ok).toBe(true)
+    if (result.ok) expect([...result.read.characteristics.values()].flat()).toHaveLength(total)
+    const pages = calls.map(url => new URL(url)).filter(url => url.pathname === `/resource/${IDS.characteristics}.json`)
+    expect(pages.map(url => url.searchParams.get('$offset'))).toEqual(['0', '500'])
+    expect(pages.every(url => url.searchParams.get('$order') === 'pin,card')).toBe(true)
+  } finally { Object.assign(tables, originals) }
 })

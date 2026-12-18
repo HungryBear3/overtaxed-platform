@@ -1,9 +1,11 @@
 "use client"
 
+import { KeepCheck } from './KeepCheck'
 import { useState } from "react"
 import Link from "next/link"
 
 import { CC_02, CC_05, CC_12 } from "@/lib/copy/canonical"
+import { NEUTRAL_REPORT_NAME, NEUTRAL_REPORT_PRICE, NEUTRAL_REPORT_LIMITS } from "@/lib/copy/neutral-report"
 import {
   FREE_COMPARISON_NO_CONCLUSION_TEXT,
   FREE_COMPARISON_UNAVAILABLE_TEXT,
@@ -79,6 +81,7 @@ export type Result = {
    */
   sharedMetric?: FreeCheckSharedMetric | null
   comparisonEvidence?: FreeCheckComparisonEvidence | null
+  insufficientComparisonMinimum?: number
   avgComparableAssessedValue: number | null
   equityRatio: number | null
   targetEquityRatio: number
@@ -185,6 +188,10 @@ export function FreeCheckResult({ result }: Props) {
   // transferred parcel and for most of the equity comps.
   const showRecordComparison = outcome?.showRecordComparison ?? false
   const canOffer = outcome?.allowCheckout === true
+    && result.appealWindowStatus?.status === "open"
+    && result.appealWindowStatus?.pendingReason === null
+    && result.appealWindowStatus?.showDates === true
+    && result.appealWindowStatus?.allowCheckout === true
 
   // Read through the guard, because this component is also fed from
   // `sessionStorage`. A carried value that fails it is a comparison we cannot
@@ -369,17 +376,27 @@ export function FreeCheckResult({ result }: Props) {
             mismatch is surfaced rather than shown. */}
         <p className="text-sm text-gray-600 mb-3" role="note">{CC_02}</p>
         <p className="text-2xl font-bold text-gray-900 mb-2">{headline}</p>
+      {outcome?.reason === "no_comparables" && (
+        <p role="note">Check the property class and building details on your assessment notice against the Assessor’s record.</p>
+      )}
+      {outcome?.reason === "property_class_unsupported" && (
+        <p role="note">This check does not cover the property class on file. Confirm the class on your assessment notice before using the county’s appeal resources.</p>
+      )}
         {brief && outcome?.code === "insufficient_evidence" && (
           <p data-testid="free-comparison-no-conclusion" className="text-sm text-gray-700 mb-4">
             {FREE_COMPARISON_NO_CONCLUSION_TEXT}
           </p>
         )}
+      {brief && outcome?.reason === "no_comparable_level" && (
+        <p role="note">Compare your assessed value per square foot with the median below, then check the building area against your notice. A difference alone does not establish overassessment or tax savings.</p>
+      )}
         {result.sourceCaveat && (
           <p className="text-sm text-gray-500 mb-6">{result.sourceCaveat}</p>
         )}
 
         {comparisonUnavailable && (
           <p data-testid="free-comparison-unavailable" className="text-sm text-gray-700 mb-4">
+            {result.insufficientComparisonMinimum === 3 && result.sharedMetric === null && 'Fewer than 3 properties met the comparison rules. '}
             {FREE_COMPARISON_UNAVAILABLE_TEXT}
           </p>
         )}
@@ -390,6 +407,7 @@ export function FreeCheckResult({ result }: Props) {
             <p className="text-sm text-gray-700">{brief.subjectTotal}</p>
             <p className="text-lg font-bold text-gray-900">{brief.subject}</p>
             <p className="text-lg font-bold text-blue-900">{brief.median}</p>
+            <p className="text-sm text-gray-700">{brief.difference}</p>
             <p className="text-xs text-gray-600">{brief.adequacy}</p>
             <p className="text-xs text-gray-600">{brief.adequacyGloss}</p>
             {provenance && <p className="text-xs text-gray-500">{provenance}</p>}
@@ -650,15 +668,16 @@ export function FreeCheckResult({ result }: Props) {
               open, and a signed eligibility policy. The county's own filing
               link is not gated — it is free and it is theirs. */}
           <div className="mt-3 flex flex-wrap gap-3">
+            {canOffer && <p>{NEUTRAL_REPORT_LIMITS}</p>}
             {canOffer && (
               <>
-                <Link href="/auth/signup?plan=diy"
+                <Link href="/checkout?plan=diy"
                   className="inline-flex items-center justify-center bg-blue-600 text-white font-semibold px-5 py-2.5 rounded-lg hover:bg-blue-700 transition-colors text-sm">
-                  Start Your Appeal
+                  {NEUTRAL_REPORT_NAME} {NEUTRAL_REPORT_PRICE}
                 </Link>
                 <Link href="/pricing"
                   className="inline-flex items-center justify-center border border-gray-300 bg-white text-gray-700 font-semibold px-5 py-2.5 rounded-lg hover:bg-gray-50 transition-colors text-sm">
-                  View Appeal Options
+                  Review pricing
                 </Link>
               </>
             )}
@@ -672,6 +691,9 @@ export function FreeCheckResult({ result }: Props) {
         </div>
       )}
 
+      {result.source === 'Cook County Open Data' && (brief || comparisonUnavailable) && (
+        <KeepCheck brief={brief} shortfall={result.insufficientComparisonMinimum === 3} provenance={provenance} pins={brief && Array.isArray(result.comps) ? result.comps.map(c=>c.pin) : []} />
+      )}
       {/* ── What Happens Next (fallback CTA when no argument) ────────────── */}
       {!appealArgumentText && !result.noAssessedValue && (
         <div className="bg-white border border-gray-200 rounded-xl p-6 shadow-sm">
@@ -681,15 +703,16 @@ export function FreeCheckResult({ result }: Props) {
             <li>Confirm your own filing deadline with the Cook County Assessor.</li>
             <li>Decide for yourself whether to file — the county's filing route is free.</li>
           </ol>
+          {canOffer && <p>{NEUTRAL_REPORT_LIMITS}</p>}
           {canOffer && (
             <div className="flex flex-wrap gap-3">
-              <Link href="/auth/signup?plan=diy"
+              <Link href="/checkout?plan=diy"
                 className="inline-flex items-center justify-center bg-blue-600 text-white font-semibold px-6 py-3 rounded-lg hover:bg-blue-700 transition-colors text-sm">
-                Start Your Appeal
+                {NEUTRAL_REPORT_NAME} {NEUTRAL_REPORT_PRICE}
               </Link>
               <Link href="/pricing"
                 className="inline-flex items-center justify-center border border-gray-300 bg-white text-gray-700 font-semibold px-6 py-3 rounded-lg hover:bg-gray-50 transition-colors text-sm">
-                View Appeal Options
+                Review pricing
               </Link>
             </div>
           )}
@@ -758,14 +781,14 @@ export function FreeCheckResult({ result }: Props) {
       {mayTakeReminder && (
       <div className="bg-white border border-blue-200 rounded-xl p-6 shadow-sm">
         <h3 className="text-base font-semibold text-gray-900 mb-1">
-          Save your results and get notified when your appeal window opens
+          Request township updates
         </h3>
         <p className="text-sm text-gray-600 mb-4">
-          Free. We&apos;ll email you when your township&apos;s appeal window opens and remind you 7 days before it closes.{" "}
+          We record your email and township for updates. This does not save your results or schedule a deadline reminder. Check filing dates directly with the county.{" "}
           <span className="text-gray-400">No spam. Unsubscribe anytime.</span>
         </p>
         {saveStatus === "success" ? (
-          <p className="text-sm font-medium text-green-700">You&apos;re on the list. We&apos;ll email you when your window opens.</p>
+          <p className="text-sm font-medium text-green-700">Request saved. Do not wait for an email to check your filing deadline.</p>
         ) : (
           <form onSubmit={handleSaveResults} className="flex flex-col sm:flex-row gap-3">
             <input
@@ -788,7 +811,7 @@ export function FreeCheckResult({ result }: Props) {
               disabled={saveStatus === "loading" || !email.trim()}
               className="bg-gray-900 text-white font-semibold px-5 py-2.5 rounded-lg hover:bg-gray-800 disabled:opacity-50 text-sm"
             >
-              {saveStatus === "loading" ? "Saving…" : "Notify me"}
+              {saveStatus === "loading" ? "Saving…" : "Request updates"}
             </button>
           </form>
         )}

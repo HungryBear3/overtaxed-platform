@@ -1,5 +1,7 @@
 "use client"
 
+import { CheckWaiting } from "./CheckWaiting"
+import { useCheckRequest } from "./useCheckRequest"
 import { freeCheckMeasurementRequestFields } from "@/lib/analytics/free-check-measurement-client";
 import { useState, useRef, useCallback } from "react"
 import type { Result } from "./FreeCheckResult"
@@ -54,8 +56,8 @@ export function FreeCheckForm({ onResult, onReset }: Props) {
   const pinInputRef = useRef<HTMLInputElement>(null)
   const [address, setAddress] = useState("")
   const [city, setCity] = useState("")
-  const [mode, setMode] = useState<"pin" | "address">("pin")
-  const [loading, setLoading] = useState(false)
+  const [mode, setMode] = useState<"pin" | "address">("address")
+  const { loading, begin, cancel, isPending } = useCheckRequest()
   const [error, setError] = useState("")
   // The selection step. Populated only by a 409 the route raised because it
   // refused to pick between parcels; cleared on every new submission.
@@ -66,7 +68,13 @@ export function FreeCheckForm({ onResult, onReset }: Props) {
   const [serviceUnavailable, setServiceUnavailable] = useState(false)
   const [showAssessorFallback, setShowAssessorFallback] = useState(false)
 
+  const invalidatePending = useCallback(() => {
+    cancel(); setError(""); setCandidates([]); setCandidateTotal(0);
+    setServiceUnavailable(false); setShowAssessorFallback(false); onReset?.();
+  }, [cancel, onReset])
+
   const handlePinChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    invalidatePending()
     const input = e.target
     const rawValue = input.value
     const cursorPos = input.selectionStart ?? rawValue.length
@@ -84,9 +92,11 @@ export function FreeCheckForm({ onResult, onReset }: Props) {
       }
       el.setSelectionRange(newCursor, newCursor)
     })
-  }, [])
+  }, [invalidatePending])
 
-  async function runCheck(selectedPin?: string) {
+  async function runCheck(selectedPin?: string, selectedAddress?: string) {
+    const request = begin()
+    if (!request) return
     setError("")
     setServiceUnavailable(false)
     setShowAssessorFallback(false)
@@ -94,9 +104,6 @@ export function FreeCheckForm({ onResult, onReset }: Props) {
       setCandidates([])
       setCandidateTotal(0)
     }
-    setLoading(true)
-    const controller = new AbortController()
-    const timeoutId = setTimeout(() => controller.abort(), 28_000)
     try {
       const res = await fetch("/api/free-check", {
         method: "POST",
@@ -108,12 +115,13 @@ export function FreeCheckForm({ onResult, onReset }: Props) {
                 ...freeCheckMeasurementRequestFields(),
                 address: address.trim(),
                 city: city.trim() || undefined,
-                ...(selectedPin ? { selectedPin } : {}),
+                ...(selectedPin ? { selectedPin, selectedAddress } : {}),
               }
         ),
-        signal: controller.signal,
+        signal: request.signal,
       })
       const data = await res.json()
+      if (!request.isCurrent()) return
       if (!res.ok) {
         // The route separates "we could not reach the county" from "the county
         // has no such address". They used to arrive as the same sentence, and
@@ -159,19 +167,20 @@ export function FreeCheckForm({ onResult, onReset }: Props) {
       })
       onResult(data)
     } catch (err) {
+      if (!request.isCurrent()) return
       if (err instanceof Error && err.name === "AbortError") {
         setError("The request took too long. Property data may be slow — please try again.")
       } else {
         setError("Network error. Please try again.")
       }
     } finally {
-      clearTimeout(timeoutId)
-      setLoading(false)
+      request.finish()
     }
   }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
+    if (isPending()) return
     setError("")
     onReset?.()
     if (mode === "pin" && !pin.trim()) {
@@ -191,24 +200,25 @@ export function FreeCheckForm({ onResult, onReset }: Props) {
 
   return (
     <form onSubmit={handleSubmit} className="bg-white border border-gray-200 rounded-xl p-6 shadow-sm">
+      {loading && <CheckWaiting onCancel={invalidatePending} />}
       <div className="flex gap-2 mb-4">
         <button
           type="button"
-          onClick={() => { setMode("pin"); setError(""); setCandidates([]); setServiceUnavailable(false); setShowAssessorFallback(false); onReset?.(); }}
-          className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
-            mode === "pin" ? "bg-blue-600 text-white" : "bg-gray-100 text-gray-700 hover:bg-gray-200"
-          }`}
-        >
-          I have my PIN
-        </button>
-        <button
-          type="button"
-          onClick={() => { setMode("address"); setError(""); setCandidates([]); setServiceUnavailable(false); setShowAssessorFallback(false); onReset?.(); }}
+          onClick={() => { invalidatePending(); setMode("address"); setError(""); setCandidates([]); setServiceUnavailable(false); setShowAssessorFallback(false); onReset?.(); }}
           className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
             mode === "address" ? "bg-blue-600 text-white" : "bg-gray-100 text-gray-700 hover:bg-gray-200"
           }`}
         >
           Look up by address
+        </button>
+        <button
+          type="button"
+          onClick={() => { invalidatePending(); setMode("pin"); setError(""); setCandidates([]); setServiceUnavailable(false); setShowAssessorFallback(false); onReset?.(); }}
+          className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+            mode === "pin" ? "bg-blue-600 text-white" : "bg-gray-100 text-gray-700 hover:bg-gray-200"
+          }`}
+        >
+          I have my PIN
         </button>
       </div>
 
@@ -247,7 +257,7 @@ export function FreeCheckForm({ onResult, onReset }: Props) {
               type="text"
               placeholder="e.g. 123 Main St"
               value={address}
-              onChange={(e) => setAddress(e.target.value)}
+              onChange={(e) => { invalidatePending(); setAddress(e.target.value) }}
               className="w-full rounded-lg border border-gray-300 px-4 py-3 text-gray-900 placeholder:text-gray-400 focus:ring-2 focus:ring-blue-500 focus:border-transparent"
             />
           </div>
@@ -260,7 +270,7 @@ export function FreeCheckForm({ onResult, onReset }: Props) {
               type="text"
               placeholder="e.g. Chicago"
               value={city}
-              onChange={(e) => setCity(e.target.value)}
+              onChange={(e) => { invalidatePending(); setCity(e.target.value) }}
               className="w-full rounded-lg border border-gray-300 px-4 py-3 text-gray-900 placeholder:text-gray-400 focus:ring-2 focus:ring-blue-500 focus:border-transparent"
             />
           </div>
@@ -287,7 +297,7 @@ export function FreeCheckForm({ onResult, onReset }: Props) {
                 <button
                   type="button"
                   disabled={loading}
-                  onClick={() => runCheck(candidate.pin.replace(/\D/g, ""))}
+                  onClick={() => runCheck(candidate.pin.replace(/\D/g, ""), candidate.address)}
                   className="w-full text-left rounded-lg border border-blue-200 bg-white px-3 py-2 hover:border-blue-400 disabled:opacity-50"
                 >
                   <span className="block text-sm font-medium text-gray-900">
@@ -313,7 +323,7 @@ export function FreeCheckForm({ onResult, onReset }: Props) {
               ? "text-amber-800 bg-amber-50 border-amber-200"
               : "text-red-600 bg-red-50 border-red-100"
           }`}
-          role={serviceUnavailable ? "status" : "alert"}
+          role={serviceUnavailable ? "status" : "alert"} aria-label="Assessment check error"
         >
           {error}
           {showAssessorFallback && (

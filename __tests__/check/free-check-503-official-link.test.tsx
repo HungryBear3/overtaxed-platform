@@ -20,7 +20,8 @@ function stubPost(status: number, body: unknown) {
 }
 
 function submitPin() {
-  fireEvent.change(screen.getByLabelText(/Cook County PIN/i), { target: { value: "16012160010000" } })
+  if (!screen.queryByLabelText(/Cook County PIN/i)) fireEvent.click(screen.getByRole("button", { name: /I have my PIN/i }))
+      fireEvent.change(screen.getByLabelText(/Cook County PIN/i), { target: { value: "16012160010000" } })
   fireEvent.click(screen.getByRole("button", { name: /check my assessment/i }))
 }
 
@@ -47,7 +48,7 @@ describe("/check 503 refusal carries the official Assessor link", () => {
 
     submitPin()
 
-    const notice = await screen.findByRole("status")
+    const notice = await screen.findByRole("status", { name: "Assessment check error" })
     const link = within(notice).getByRole("link", { name: /Assessor's address search/i })
     expect(link.getAttribute("href")).toBe(OFFICIAL_ADDRESS_SEARCH_URL)
     expect(link.getAttribute("target")).toBe("_blank")
@@ -61,7 +62,7 @@ describe("/check 503 refusal carries the official Assessor link", () => {
 
     submitPin()
 
-    const notice = await screen.findByRole("status")
+    const notice = await screen.findByRole("status", { name: "Assessment check error" })
     expect(notice.textContent).toContain(HOLD_ERROR)
     const hrefs = within(notice).getAllByRole("link").map((a) => a.getAttribute("href"))
     expect(hrefs).toEqual([OFFICIAL_ADDRESS_SEARCH_URL])
@@ -73,7 +74,7 @@ describe("/check 503 refusal carries the official Assessor link", () => {
 
     submitPin()
 
-    await screen.findByRole("status")
+    await screen.findByRole("status", { name: "Assessment check error" })
     expect(screen.queryByRole("button", { name: /paid|checkout|report/i })).toBeNull()
     expect(screen.queryByRole("link", { name: /paid|checkout|pricing/i })).toBeNull()
   })

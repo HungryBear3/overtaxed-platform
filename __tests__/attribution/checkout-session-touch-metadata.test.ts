@@ -169,9 +169,13 @@ function instant(daysAgo: number): { at: number; iso: string } {
 }
 
 beforeEach(() => {
+  // Freeze Date so touch ages and snapshot freshness share the known calendar.
+  jest.useFakeTimers({ now: new Date("2026-11-06T18:00:00Z"), doNotFake: ["nextTick", "queueMicrotask", "hrtime", "performance", "setImmediate", "clearImmediate", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] })
   jest.clearAllMocks()
   armOpenWindow()
 })
+
+afterEach(() => jest.useRealTimers())
 
 describe("submitted attribution touches", () => {
   it("stamps no touch whose campaign tuple is not owner-approved, beside the GA identifiers, and still checks out", async () => {

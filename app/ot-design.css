@@ -1454,6 +1454,12 @@ body.ot-stars-on .ot-logo-mark::before {
   flex-shrink: 0;
 }
 .ot-result-window strong { color: oklch(0.28 0.12 150); font-weight: 600; }
+.ot-result-followup {display:grid;gap:12px;min-width:0;margin:18px 0;padding:16px;border:1px solid var(--primary-strong);border-radius:14px;background:#f4faf7;color:#16352c;overflow-wrap:anywhere}
+.ot-result-followup p {margin:0;font-size:14px;line-height:1.5}
+.ot-result-followup .ot-input {width:100%;box-sizing:border-box;min-width:0;font-size:16px}
+.ot-followup-consent {display:flex;align-items:flex-start;gap:10px;font-size:14px;line-height:1.5;cursor:pointer}
+.ot-followup-consent input {flex:none;width:20px;height:20px}
+.ot-result-followup button:disabled {opacity:.6;cursor:not-allowed}
 .ot-result-altline {
   margin-top: 12px;
   text-align: center;
@@ -4314,6 +4320,18 @@ body.ot-stars-on .ot-logo-mark::before {
   letter-spacing: 0.06em;
 }
 
+/* Mobile: move the form ahead of the extended value proposition. */
+@media (max-width: 1100px) {
+  .ot-hero-split .ot-hero-inner-split { gap: 0; }
+  .ot-hero-split .ot-hero-l,
+  .ot-hero-split .ot-hero-narrative { display: contents; }
+  .ot-hero-split .ot-hero-r { order: 1; margin: 24px 0 32px; }
+  .ot-hero-split .ot-hero-valueprop,
+  .ot-hero-split .ot-hero-deliverables { order: 2; }
+  .ot-hero-split .ot-hero-deliverables { margin-top: 12px; }
+}
+.ot-sample-suppressed-note { max-width: 1100px; margin: 24px auto; padding: 0 20px; font-size: 13px; color: var(--muted-foreground); }
+
 /* ─── Mobile (<960px) ─── */
 @media (max-width: 1100px) {
   .ot-hero-inner-split { grid-template-columns: 1fr; gap: 56px; padding: 56px 24px 72px; }
@@ -5516,4 +5534,38 @@ html, body { overflow-x: clip; max-width: 100%; }
   display: block;
   font-size: 12px;
   color: var(--muted-foreground);
+}
+
+.ot-check-waiting {
+  padding: 16px;
+  margin-block: 12px;
+  border: 1px solid #c3d3df;
+  border-radius: 12px;
+  background: #f3f7fa;
+  color: #18334a;
+  font-size: 14px;
+  line-height: 1.5;
+  text-align: left;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ot-check-waiting p { margin-block: 8px; }
+.ot-check-waiting ul { list-style: disc; padding-left: 20px; }
+.ot-check-waiting button {
+  min-height: 44px;
+  padding: 8px 16px;
+  border: 1px solid currentColor;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.ot-check-waiting button:focus-visible { outline: 3px solid #2463eb; outline-offset: 3px; }
+.ot-sticky-bar-form:has(.ot-check-waiting) { flex-wrap: wrap; }
+.ot-sticky-bar-form .ot-check-waiting {
+  flex: 1 0 100%;
+  max-height: 45vh;
+  overflow-y: auto;
+  order: 3;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ot-spin { animation: none; }
 }

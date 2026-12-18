@@ -367,7 +367,7 @@ async function check(options: CountyOptions = {}) {
     status: response.status,
     body,
     calls: county.calls,
-    markup: renderToStaticMarkup(createElement(FreeCheckResult, { result: body as Result })),
+    markup: response.ok ? renderToStaticMarkup(createElement(FreeCheckResult, { result: body as Result })) : "",
   }
 }
 
@@ -842,6 +842,10 @@ describe("controlled synthetic transport: read stability and source failure, fre
   })
 
   it("withholds on a county outage rather than falling back to loose comparables", async () => {
-    expectNoComparison(await check({ failCanonical: true }))
+    const r = await check({ failCanonical: true })
+    expect(r.status).toBe(503)
+    expect(r.body.code).toBe("COMPARISON_UNAVAILABLE")
+    expect(r.body).not.toHaveProperty("outcome")
+    expect(r.body).not.toHaveProperty("subject")
   })
 })

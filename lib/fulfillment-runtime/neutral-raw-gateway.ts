@@ -191,10 +191,10 @@ class Reader {
     }
     return out
   }
-  async forPins(dataset: Dataset, pins: string[], roles: Role[], cards = false): Promise<Row[]> {
+  async forPins(dataset: Dataset, pins: string[], roles: Role[], cards = false, batchSize = 100): Promise<Row[]> {
     const out: Row[] = []
-    for (let start = 0; start < pins.length; start += 100) {
-      const chunk = pins.slice(start, start + 100)
+    for (let start = 0; start < pins.length; start += batchSize) {
+      const chunk = pins.slice(start, start + batchSize)
       const where = `year=${OFFICIAL_TAX_YEAR} AND pin in(${chunk.map(value => `'${value}'`).join(",")})`
       const rows = await (cards ? this.allCards(dataset, where, roles) : this.all(dataset, where, roles))
       if (rows.some(row => !chunk.includes(pin(row)))) throw new Refusal("NEUTRAL_RAW_IDENTITY_CONFLICT")
@@ -366,7 +366,26 @@ async function readFreePool(input: { propertyPin: string }, deps: NeutralRawDeps
       return n
     }
     const countBefore = await count()
-    const pool = await active.all(universe, where, ["candidates"])
+    // Free only: count is a bound, not proof of completeness. Keep the final
+    // empty probe for exact multiples, enforce order across page boundaries,
+    // and drain a failed wave before returning. Never reuse an earlier read.
+    const pool: Row[] = []
+    let previousPin = ""
+    for (let start = 0; start <= countBefore; start += 3 * PAGE) {
+      const offsets = [start, start + PAGE, start + 2 * PAGE].filter(n => n <= countBefore)
+      const pages = await together<Row[][]>(offsets.map(offset => () =>
+        active.one(universe, query(universe, where, PAGE, offset), ["candidates"], PAGE)))
+      for (const page of pages) {
+        if (page.length !== Math.min(PAGE, countBefore - pool.length)) throw new Refusal("NEUTRAL_RAW_PAGINATION_CONFLICT")
+        for (const row of page) {
+          year(row)
+          const id = pin(row)
+          if (id <= previousPin) throw new Refusal("NEUTRAL_RAW_PAGINATION_CONFLICT")
+          previousPin = id
+          pool.push(row)
+        }
+      }
+    }
     if (pool.length !== countBefore) throw new Refusal("NEUTRAL_RAW_PAGINATION_CONFLICT")
     const pooledSubject = pool.find(row => pin(row) === subjectPin)
     if (!pooledSubject || text(pooledSubject.class) !== propertyClass) throw new Refusal("NEUTRAL_RAW_IDENTITY_CONFLICT")
@@ -375,10 +394,25 @@ async function readFreePool(input: { propertyPin: string }, deps: NeutralRawDeps
       if (!/^2\d{2}$/.test(rowClass) || rowClass === "299" || text(row.township_code) !== townshipCode || text(row.township_name) !== township || text(row.nbhd_code) !== neighborhoodCode) throw new Refusal("NEUTRAL_RAW_IDENTITY_CONFLICT")
     }
     const pins = pool.map(pin)
+    // Free check only: use the already bounded 250-PIN batch for small pools
+    // too, avoiding redundant 100-PIN trips. Never share rows between reads.
+    // Keep card pagination, the first-batch refusal fence, two disjoint lanes
+    // per dataset (at most six requests), and every global/epoch/count limit.
+    const parallelPins = async (dataset: Dataset, roles: Role[], cards = false) => {
+      const size = 250
+      if (pins.length <= size) return active.forPins(dataset, pins, roles, cards, size)
+      const first = await active.forPins(dataset, pins.slice(0, size), roles, cards, size)
+      const middle = size + Math.ceil((pins.length - size) / (2 * size)) * size
+      const [left, right] = await together<[Row[], Row[]]>([
+        () => active.forPins(dataset, pins.slice(size, middle), roles, cards, size),
+        () => active.forPins(dataset, pins.slice(middle), roles, cards, size),
+      ])
+      return first.concat(left, right)
+    }
     const [chars, values, addresses] = await together<[Row[], Row[], Row[]]>([
-      () => active.forPins(charsDataset, pins, ["subject", "candidates", "proration"], true),
-      () => active.forPins(assessedDataset, pins, ["subject", "assessed_values"]),
-      () => active.forPins(COUNTY_DATASETS.addresses, pins, ["subject", "addresses"]),
+      () => parallelPins(charsDataset, ["subject", "candidates", "proration"], true),
+      () => parallelPins(assessedDataset, ["subject", "assessed_values"]),
+      () => parallelPins(COUNTY_DATASETS.addresses, ["subject", "addresses"]),
     ])
     const [countAfter, epochAfter] = await together<[number, string]>([count, epochs])
     if (countAfter !== countBefore || epochAfter !== epochBefore) throw new Refusal("NEUTRAL_RAW_PAGINATION_CONFLICT")

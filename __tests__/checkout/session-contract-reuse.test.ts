@@ -298,15 +298,18 @@ async function postT2(checkoutKey: string, extra: Record<string, unknown> = {}) 
 }
 
 beforeEach(() => {
+  // Freeze Date inside the known calendar, without changing race scheduling.
+  jest.useFakeTimers({ now: new Date("2026-11-06T18:00:00Z"), doNotFake: ["nextTick", "queueMicrotask", "hrtime", "performance", "setImmediate", "clearImmediate", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] })
   jest.clearAllMocks()
   state.orders.clear()
   state.stripeSessions.clear()
   createCount = 0
   nowMs = Date.now()
-  jest.useRealTimers()
   mockPolicy.version = "test-policy-2026-08-19"
   armWindow()
 })
+
+afterEach(() => jest.useRealTimers())
 
 describe("POST /api/checkout/session server-authoritative OT contract reuse", () => {
   it("treats two browser nonces for the same normalized OT contract as one order and one payable session", async () => {

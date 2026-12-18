@@ -89,17 +89,36 @@ export type FreeComparisonBrief = {
   subjectTotal: string
   subject: string
   median: string
+  /** Neutral signed percentage, rounded once to one decimal; never a savings estimate. */
+  difference: string
   adequacy: string
   adequacyGloss: string
 }
 
-/** The accepted brief, verbatim, plus the subject's total with its stage and year. */
+/**
+ * Use the published numeric rates, never the rounded dollar display strings.
+ * Callers must still guard the complete metric before rendering the brief.
+ * Refuse nonfinite arithmetic; normalize rounded zero so it has neither sign.
+ */
+function comparisonDifference(metric: FreeCheckSharedMetric): string {
+  const label = "Difference from comparable median assessed value per building sq ft"
+  if (!isFreeCheckSharedMetric(metric)) return `${label}: unavailable.`
+  const median = metric.comparableMedian
+  const percent = ((metric.subjectAssessedCentsPerBuildingSqft - median.value) / median.value) * 100
+  if (!Number.isFinite(percent)) return `${label}: unavailable.`
+  const magnitude = Math.abs(percent).toFixed(1)
+  const signed = Number(magnitude) === 0 ? "0.0" : `${percent > 0 ? "+" : "-"}${magnitude}`
+  return `${label} (${median.count} properties, you excluded): ${signed}%`
+}
+
+/** The accepted brief plus the subject total and neutral median difference. */
 export function freeComparisonBrief(metric: FreeCheckSharedMetric): FreeComparisonBrief {
   const median = metric.comparableMedian
   return {
     subjectTotal: `Your mailed assessed value, tax year ${metric.taxYear}: ${wholeDollars(metric.subjectAssessedTotalCents)}`,
     subject: `Your assessed value per building sq ft: ${perSqft(metric.subjectAssessedCentsPerBuildingSqft)}`,
     median: `Comparable median (${median.count} properties, you excluded): ${perSqft(median.value)}`,
+    difference: comparisonDifference(metric),
     adequacy: "Sample adequacy: NOT QUALIFIED. Assessed values only, not market value or savings.",
     adequacyGloss:
       "“NOT QUALIFIED” describes this data sample: whether it is large enough to rely on has not been validated. It does not mean the property or its owner is ineligible for anything.",

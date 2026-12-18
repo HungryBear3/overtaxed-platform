@@ -50,7 +50,11 @@ describe("OT home free-check flow", () => {
     fireEvent.click(screen.getByRole("button", { name: /check my assessment/i }));
 
     await waitFor(() => expect(screen.getByText(/Sample data — not your submitted address · Sample result/i)).toBeTruthy());
-    expect(screen.getAllByText(/12\.1%/).length).toBeGreaterThan(0);
+    // No canonical outcome grants figures here. The old positive assertion
+    // accidentally matched unrelated decorative sample cards, not the result.
+    expect(screen.queryByText(/12\.1%/)).toBeNull();
+    expect(document.querySelector('.ot-hero-preview')).toBeNull();
+    expect(document.querySelector('.ot-sample')).toBeNull();
     expect(screen.getAllByText(/Cicero Township/).length).toBeGreaterThan(0);
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/free-check",
@@ -80,7 +84,7 @@ describe("OT home free-check flow", () => {
     expect(screen.queryByRole("link", { name: /^Contingency$/ })).toBeNull();
   });
 
-  it("offers the packet only when the route says checkout is allowed", async () => {
+  it("offers the report only when the outcome and verified window allow checkout", async () => {
     // The mirror of the case above: the same panel, the same client code, with
     // `allowCheckout` true. Without this, "no CTA" is also satisfied by a panel
     // that can no longer render one at all.
@@ -108,6 +112,7 @@ describe("OT home free-check flow", () => {
       potentialOverpaymentPerYear: 1447,
       potentialOverpayment3Year: 4341,
       appealWindowStatus: {
+        pendingReason: null, showDates: true, allowCheckout: true,
         township: "Lake View",
         status: "open",
         openDate: "2026-05-28",
@@ -124,7 +129,8 @@ describe("OT home free-check flow", () => {
     fireEvent.click(screen.getByRole("button", { name: /check my assessment/i }));
 
     await waitFor(() => expect(screen.getByText(/Your free check · 5236 N KENMORE AVE/i)).toBeTruthy());
-    expect(screen.getByText(/DIY Appeal Packet \$69/)).toBeTruthy();
+    expect(document.querySelector('.ot-check-result a[href="/checkout?plan=diy"]')?.textContent).toContain('Report $69');
+    expect(document.querySelector('.ot-check-result')?.textContent).not.toMatch(/\$1,447|\$4,341|\/yr/);
     expect(screen.queryByText(/Done-For-You/)).toBeNull();
     expect(screen.queryByRole("link", { name: /^Contingency$/ })).toBeNull();
   });

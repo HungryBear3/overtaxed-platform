@@ -47,17 +47,17 @@ const timing = () => info.mock.calls.filter((c) => c[0] === "[free-check] timing
 describe("[free-check] timing", () => {
   it("PIN, comparison ok: one line, addressMs null", async () => {
     await run(PIN_INPUT, { comparisonRequestMs: 1_000 })
-    expect(timing()).toEqual([{ input: "pin", addressMs: null, lookupMs: 0, budgetLeftMs: 22_000, comparisonMs: 18_000, comparison: "ok" }])
+    expect(timing()).toEqual([{ input: "pin", addressMs: null, lookupMs: 0, budgetLeftMs: 40_000, comparisonMs: 15_000, comparison: "ok" }])
   })
   it("address, budget spent by the search: the line shows where the time went", async () => {
-    await run(ADDRESS_INPUT, { addressQueryMs: 22_000 })
-    expect(timing()).toEqual([{ input: "address", addressMs: 22_000, lookupMs: 0, budgetLeftMs: 0, comparisonMs: 0, comparison: "NEUTRAL_RAW_SOURCE_UNAVAILABLE" }])
+    await run(ADDRESS_INPUT, { addressQueryMs: 40_000 })
+    expect(timing()).toEqual([{ input: "address", addressMs: 40_000, lookupMs: 0, budgetLeftMs: 0, comparisonMs: 0, comparison: "NEUTRAL_RAW_SOURCE_UNAVAILABLE" }])
   })
   it("address, refused part-way: budget left and time spent are both visible", async () => {
-    await run(ADDRESS_INPUT, { addressQueryMs: 6_000, comparisonRequestMs: 1_000 })
+    await run(ADDRESS_INPUT, { addressQueryMs: 28_000, comparisonRequestMs: 1_000 })
     const [line] = timing()
-    expect(line).toMatchObject({ input: "address", addressMs: 6_000, budgetLeftMs: 16_000, comparison: "NEUTRAL_RAW_SOURCE_UNAVAILABLE" })
-    expect(line.comparisonMs).toBeGreaterThanOrEqual(16_000)
+    expect(line).toMatchObject({ input: "address", addressMs: 28_000, budgetLeftMs: 12_000, comparison: "NEUTRAL_RAW_SOURCE_UNAVAILABLE" })
+    expect(line.comparisonMs).toBeGreaterThanOrEqual(12_000)
   })
   it("carries only the six bounded fields: no PIN, address, city or figure anywhere in any log call", async () => {
     await run(ADDRESS_INPUT)

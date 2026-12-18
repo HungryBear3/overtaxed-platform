@@ -182,6 +182,8 @@ export interface ParsedFreeCheckAddress {
   suffix: string | null
   /** Unit / apartment designator value, uppercase, or null. */
   unit: string | null
+  /** Parcel location identity, never a disposable address annotation. */
+  locationQualifier?: "REAR" | null
   city: string
   zip: string | null
   /**
@@ -268,6 +270,16 @@ export function parseFreeCheckAddress(
       .trim()
   }
 
+  // Oak Park is also a street name. Split only with an explicit state tail
+  // and an independent street name before it. Never infer a parcel here.
+  if (!cityPart && /\sOak Park,?\s+(?:IL|Illinois)\.?(?:\s+\d{5}(?:-\d{4})?)?$/i.test(raw)) {
+    const street = streetPart.match(/^(.+)\s+Oak Park$/i)?.[1]?.trim()
+    if (street && /^\d+\s+\S+/.test(street) && !/^\d+\s+(?:N|S|E|W|NE|NW|SE|SW|North|South|East|West)$/i.test(street)) {
+      streetPart = street
+      cityPart = 'Oak Park'
+    }
+  }
+
   // ── "… Chicago" with no comma ────────────────────────────────────────────
   if (!cityPart) {
     const suffixCity = streetPart.match(/^(.*)\s+(CHICAGO)$/i)
@@ -309,6 +321,15 @@ export function parseFreeCheckAddress(
 
   let suffix: string | null = null
   let suffixDisplay: string | null = null
+  // Only the verified terminal shape NAME SUFFIX REAR. Keep it as identity,
+  // not a unit or a word to discard; unknown terminal words remain street text.
+  let locationQualifier: "REAR" | null = null
+  let qualifierDisplay: string | null = null
+  if (houseNumber && tokens.length >= 3 && tokens[tokens.length - 1] === "REAR" && SUFFIXES[tokens[tokens.length - 2]]) {
+    locationQualifier = "REAR"
+    qualifierDisplay = display[display.length - 1]
+    take("back")
+  }
   if (!directional && tokens.length > 2) {
     const trailingDirectional = tokens[tokens.length - 1]
     const trailingSuffix = tokens[tokens.length - 2]
@@ -340,11 +361,11 @@ export function parseFreeCheckAddress(
   }
 
   const streetName = tokens.map(normalizeOrdinal).join(" ")
-  const street = [houseNumber, directional, streetName, suffix].filter(Boolean).join(" ")
+  const street = [houseNumber, directional, streetName, suffix, locationQualifier].filter(Boolean).join(" ")
   const streetDisplay = directionalWasTrailing
-    ? [houseNumberDisplay, display.join(" ") || null, suffixDisplay, directionalDisplay]
+    ? [houseNumberDisplay, display.join(" ") || null, suffixDisplay, directionalDisplay, qualifierDisplay]
         .filter(Boolean).join(" ")
-    : [houseNumberDisplay, directionalDisplay, display.join(" ") || null, suffixDisplay]
+    : [houseNumberDisplay, directionalDisplay, display.join(" ") || null, suffixDisplay, qualifierDisplay]
         .filter(Boolean).join(" ")
 
   return {
@@ -357,6 +378,7 @@ export function parseFreeCheckAddress(
     suffix,
     unit,
     city: cityPart,
+    locationQualifier,
     zip,
     queryFragments: buildQueryFragments({ houseNumber, directional, streetName, suffix }),
   }
@@ -488,6 +510,7 @@ export interface AddressCandidateRecord {
 }
 
 export interface RankedAddressCandidate extends AddressCandidateRecord {
+  locationQualifier?: "REAR" | null
   /** Unit parsed out of the county's own address string, or null. */
   unit: string | null
   houseNumber: string | null
@@ -543,6 +566,7 @@ export function rankAddressCandidates(
     if (parsed.directional && record.directional && parsed.directional !== record.directional) continue
     if (parsed.suffix && record.suffix && parsed.suffix !== record.suffix) continue
     if (parsed.unit && record.unit && parsed.unit !== record.unit) continue
+    if (parsed.locationQualifier && parsed.locationQualifier !== record.locationQualifier) continue
 
     // ── Scores ────────────────────────────────────────────────────────────
     const candidateCity = (candidate.city ?? "").trim().toUpperCase()
@@ -571,6 +595,7 @@ export function rankAddressCandidates(
       city: (candidate.city ?? "").trim(),
       zip: candidateZip,
       unit: record.unit,
+      locationQualifier: record.locationQualifier,
       houseNumber: record.houseNumber,
       directional: record.directional,
       streetName: record.streetName,
@@ -604,6 +629,13 @@ export function resolveAddressCandidates(
   const maxCandidates = options.maxCandidates ?? 8
   const survivors = rankAddressCandidates(parsed, candidates)
   if (survivors.length === 0) return { kind: "none" }
+
+  // Location-qualified parcels always go through the explicit picker, even
+  // when a typed qualifier leaves only one survivor. Never choose by score.
+  if (survivors.some((candidate) => candidate.locationQualifier)) {
+    const selectable = survivors.slice(0, maxCandidates)
+    return { kind: "ambiguous", candidates: selectable, total: survivors.length, selectable }
+  }
 
   if (parsed.unit) {
     const exact = survivors.filter((c) => c.unit === parsed.unit)
@@ -658,11 +690,13 @@ function readingCorroboratesAddress(
   parsed: ParsedFreeCheckAddress,
   selected: Pick<
     RankedAddressCandidate,
-    "houseNumber" | "directional" | "streetName" | "suffix" | "unit"
+    "houseNumber" | "directional" | "streetName" | "suffix" | "unit" | "locationQualifier"
   >,
   record: ParsedFreeCheckAddress,
 ): boolean {
   if (!record.streetName || !parsed.streetName) return false
+  if ((selected.locationQualifier ?? null) !== (record.locationQualifier ?? null)) return false
+  if (parsed.locationQualifier && parsed.locationQualifier !== record.locationQualifier) return false
   if (record.streetName !== selected.streetName) return false
   if (selected.houseNumber && record.houseNumber !== selected.houseNumber) return false
   if (selected.directional && record.directional !== selected.directional) return false
@@ -699,8 +733,8 @@ export function recordCorroboratesAddress(
   parsed: ParsedFreeCheckAddress,
   selected: Pick<
     RankedAddressCandidate,
-    "pin" | "houseNumber" | "directional" | "streetName" | "suffix" | "unit"
-  >,
+    "pin" | "houseNumber" | "directional" | "streetName" | "suffix" | "unit" | "locationQualifier"
+  > & Partial<Pick<RankedAddressCandidate, "city">>,
   recordPin: string | null | undefined,
   recordAddress: string,
   recordCity: string = "",
@@ -709,6 +743,9 @@ export function recordCorroboratesAddress(
   if (normalizedRecordPin.length !== 14 || normalizedRecordPin !== selected.pin) return false
 
   const record = parseFreeCheckAddress(recordAddress ?? "", recordCity ?? "")
+  // Explicit locality is identity, not merely a ranking preference.
+  if (parsed.city.trim() && parsed.city.trim().toUpperCase() !== record.city.trim().toUpperCase()) return false
+  if (selected.city?.trim() && selected.city.trim().toUpperCase() !== record.city.trim().toUpperCase()) return false
   if (readingCorroboratesAddress(parsed, selected, record)) return true
 
   const countyRecord = parseCountyRecordAddress(recordAddress ?? "", recordCity ?? "")

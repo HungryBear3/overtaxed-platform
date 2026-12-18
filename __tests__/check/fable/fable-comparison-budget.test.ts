@@ -10,7 +10,7 @@
  *
  * What it establishes: with identical county data and an identical comparison
  * cost, the address path can refuse where the PIN path answers, purely because
- * the 22 s budget is counted from request start and the address search spends it
+ * the 40 s budget is counted from request start and the address search spends it
  * first. What it does NOT establish: that this is what happened in production.
  * Latency here is simulated by advancing a fake clock.
  */
@@ -60,23 +60,12 @@ function expectReleased(body: any) {
   expect(body.sharedMetric.comparableMedian).toMatchObject({ status: "COMPUTED", count: 10, minimumCount: 3 })
   expect(body.sharedMetric.comparableMedian.value).toBeCloseTo(1886.7686056372015, 8)
   expect(body.sharedMetric.subjectAssessedCentsPerBuildingSqft).toBeCloseTo(2029.520295202952, 8)
-  expect(body.comparisonEvidence).toMatchObject({ candidateCount: 195, candidateAcceptedCount: 10, candidateExcludedCount: 28, sourceResponseCount: 18 })
+  expect(body.comparisonEvidence).toMatchObject({ candidateCount: 195, candidateAcceptedCount: 10, candidateExcludedCount: 28, sourceResponseCount: 15 })
   expect(body).not.toHaveProperty("noAssessedValue")
 }
-/** The address-evidence shape: every key evidence/address-recheck.json carries. */
 function expectRefusedShape(body: any) {
-  expect(body.success).toBe(true)
-  expect(body.outcome).toEqual({ code: "insufficient_evidence", headline: expect.any(String), allowCheckout: false, reason: "no_comparables", showFigures: false, showRecordComparison: false })
-  expect(body.subject.assessedTotalValue).toBeNull()
-  expect(body.subject.marketValue).toBeNull()
-  expect(body.subject.taxYear).toBe(2026)
-  expect(body.compCount).toBe(0)
-  expect(body.comps).toEqual([])
-  expect(body.sharedMetric).toBeNull()
-  expect(body.comparisonEvidence).toBeNull()
-  expect(body.compSelection.label).toBe("No comparable properties are shown for this property.")
-  expect(body).not.toHaveProperty("noAssessedValue")
-  expect(body).not.toHaveProperty("message")
+  expect(body).toMatchObject({code:"COMPARISON_UNAVAILABLE",retryable:true})
+  for (const key of ["success","subject","outcome","comps","sharedMetric","measurement","comparisonEvidence"]) expect(body).not.toHaveProperty(key)
 }
 
 describe("same data, same reader: PIN and address agree when the budget is not spent", () => {
@@ -85,7 +74,7 @@ describe("same data, same reader: PIN and address agree when the budget is not s
     expect(r.status).toBe(200)
     expectReleased(r.body)
     expect(r.addressCalls).toHaveLength(0)
-    expect(r.comparisonCalls).toHaveLength(18)
+    expect(r.comparisonCalls).toHaveLength(15)
     expect(blockers()).toEqual([])
   })
   it("address → the same released comparison", async () => {
@@ -103,23 +92,23 @@ describe("same data, same reader: PIN and address agree when the budget is not s
 })
 
 describe("the request-start budget: address search time is taken from the comparison", () => {
-  it("address search uses the whole 22 s → zero comparison requests, NEUTRAL_RAW_SOURCE_UNAVAILABLE, address-evidence shape", async () => {
-    const r = await run(ADDRESS_INPUT, { addressQueryMs: 22_000 })
-    expect(r.status).toBe(200)
+  it("address search uses the whole 40 s → zero comparison requests, NEUTRAL_RAW_SOURCE_UNAVAILABLE, retryable error", async () => {
+    const r = await run(ADDRESS_INPUT, { addressQueryMs: 40_000 })
+    expect(r.status).toBe(503)
     expectRefusedShape(r.body)
     expect(r.comparisonCalls).toHaveLength(0)
     expect(blockers()).toEqual(["NEUTRAL_RAW_SOURCE_UNAVAILABLE"])
   })
   it("identical comparison cost: PIN answers, address refuses part-way", async () => {
-    // 1 s per comparison request, serialised by the fake clock: 18 s in all.
+    // 1 s per comparison request, serialised by the fake clock: 15 s in all.
     const pin = await run(PIN_INPUT, { comparisonRequestMs: 1_000 })
     expectReleased(pin.body)
     jest.restoreAllMocks(); warn = jest.spyOn(console, "warn").mockImplementation(() => {})
     jest.setSystemTime(new Date("2026-11-06T21:00:00.000Z"))
-    const address = await run(ADDRESS_INPUT, { addressQueryMs: 6_000, comparisonRequestMs: 1_000 })
+    const address = await run(ADDRESS_INPUT, { addressQueryMs: 28_000, comparisonRequestMs: 1_000 })
     expectRefusedShape(address.body)
     expect(address.comparisonCalls.length).toBeGreaterThan(0)
-    expect(address.comparisonCalls.length).toBeLessThan(18)
+    expect(address.comparisonCalls.length).toBeLessThan(15)
     expect(blockers()).toEqual(["NEUTRAL_RAW_SOURCE_UNAVAILABLE"])
   })
   it("the blocker name alone does not identify the cause: an upstream 429 logs the same name", async () => {
@@ -142,13 +131,15 @@ describe("the request-start budget: address search time is taken from the compar
   })
 })
 
-describe("stages that ignore the budget", () => {
-  it("address search and subject lookup run to completion even after the 22 s has gone", async () => {
-    const r = await run(ADDRESS_INPUT, { addressQueryMs: 30_000 })
-    // Nothing stops the request: the subject lookup still issues its queries
-    // and the route still answers 200 after a simulated 30 s, past maxDuration.
-    expect(r.lookupCalls.length).toBeGreaterThan(0)
-    expect(r.status).toBe(200)
-    expectRefusedShape(r.body)
-  })
+it("batching lets a 24-second address search complete inside the unchanged 40-second budget", async () => {
+  const r = await run(ADDRESS_INPUT, { addressQueryMs: 24_000, comparisonRequestMs: 1_000 })
+  expect(r.status).toBe(200)
+  expectReleased(r.body)
+  expect(r.comparisonCalls).toHaveLength(15)
+})
+
+it("a formerly 24-second address check still releases the verified comparison", async () => {
+  const r = await run(ADDRESS_INPUT, {addressQueryMs: 6_000, comparisonRequestMs: 1_000})
+  expect(r.status).toBe(200)
+  expectReleased(r.body)
 })

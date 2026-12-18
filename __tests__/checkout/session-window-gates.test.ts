@@ -147,15 +147,10 @@ const FIXTURE_CALENDAR_URL = "https://www.cookcountyassessoril.gov/assessment-ca
 /**
  * Put a verified, currently-open Assessor window in the snapshot.
  *
- * Dates are relative to the run instant rather than pinned literals: the
- * canonical state requires a same-day retrieval inside 14 days of a close, and
- * a fixture with hard-coded 2026 dates would go stale the way the map this
- * branch removes did.
- *
- * Relative dates do not outlive the checkout holiday calendar, though: it covers
- * 2026 only, and the cutoff refuses a run day or close day outside that year.
- * From 2026-12-12 the default 20-day close lands in 2027, so a case that expects
- * checkout to open needs a supported calendar before it can pass.
+ * Dates are relative to the explicit test clock, not the CI run date. This
+ * keeps retrieval freshness and the close inside the known 2026 calendar.
+ * Separate year-boundary cases below deliberately leave that calendar and
+ * require the real cutoff and route to refuse, without extending authority.
  */
 function armWindow(
   townships: Array<{ key: string; name: string }>,
@@ -220,6 +215,9 @@ function request(body: Record<string, unknown>) {
 }
 
 beforeEach(() => {
+  // Keep snapshot freshness, tokens and checkout inside the known 2026 calendar.
+  // Only Date is frozen; asynchronous race/barrier scheduling stays real.
+  jest.useFakeTimers({ now: new Date("2026-11-06T18:00:00Z"), doNotFake: ["nextTick", "queueMicrotask", "hrtime", "performance", "setImmediate", "clearImmediate", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] })
   // `clearAllMocks` clears recorded calls but leaves queued `*Once`
   // implementations in place, so an unconsumed one-shot from a case that
   // returned early leaks into the next case. Every mock below is reset and
@@ -779,6 +777,8 @@ describe("GA4 attribution survives the held-product boundary", () => {
   })
 })
 
+afterEach(() => jest.useRealTimers())
+
 describe("the approved three-business-day product cutoff", () => {
   // The Gate A owner ruling of 2026-08-31 (D-3 / T-1) is: deliver within one
   // business day, and do not sell a packet when the Assessor window closes
@@ -787,10 +787,8 @@ describe("the approved three-business-day product cutoff", () => {
   //
   // Close days are constructed by stepping Chicago calendar days until the
   // required number of business days remains, counted against the same Cook
-  // County 2026 holiday set the route's cutoff applies, so these cases mean the
-  // same thing whatever weekday the suite runs on while the run day and close
-  // day are both in 2026. That set says nothing about 2027, so the search below
-  // treats 2027 as holiday-free and the cutoff refuses any close it finds there.
+  // County 2026 holiday set the route's cutoff applies. The explicit test clock
+  // keeps these positive fixtures in 2026; unsupported years are tested apart.
   // The arithmetic itself is proven independently in
   // `__tests__/checkout/business-days.test.ts`.
 
@@ -820,6 +818,34 @@ describe("the approved three-business-day product cutoff", () => {
       minimumBusinessDays: 3,
     })
     expect(db.__upsert).not.toHaveBeenCalled()
+    expect(stripeCreate).not.toHaveBeenCalled()
+    expect(stripeRetrievePrice).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["2026-12-12T18:00:00Z", "2026-12-12", "2027-01-01"],
+    ["2027-01-01T05:59:59Z", "2026-12-31", "2027-01-20"],
+    ["2027-01-01T06:00:00Z", "2027-01-01", "2027-01-21"],
+  ])("refuses unsupported calendar authority at %s before persistence or provider access", async (instant, today, closeDay) => {
+    jest.setSystemTime(new Date(instant))
+    // Still fresh and open: the refusal must be the real holiday-calendar gate.
+    // At Chicago midnight, a five-second-old retrieval belongs to yesterday.
+    armWindow([{ key: "jefferson", name: "Jefferson" }], { closeDay, retrievedAt: new Date().toISOString() })
+    mockPolicy.version = "test-policy-2026-08-19"
+
+    expect(evaluateCheckoutBusinessDayCutoff({ closeDate: closeDay, now: new Date() })).toEqual({
+      allowed: false,
+      reason: "unsupported_holiday_calendar",
+      businessDaysRemaining: null,
+      evaluatedChicagoDay: today,
+      closeDay,
+    })
+    const res = await POST(request({ ...base, tier: "T2" }) as never)
+    expect(res.status).toBe(409)
+    expect(await res.json()).toMatchObject({ code: "CHECKOUT_WINDOW_CLOSING_TOO_SOON", minimumBusinessDays: 3 })
+    expect(db.__upsert).not.toHaveBeenCalled()
+    expect(db.__update).not.toHaveBeenCalled()
+    expect(db.__updateMany).not.toHaveBeenCalled()
     expect(stripeCreate).not.toHaveBeenCalled()
     expect(stripeRetrievePrice).not.toHaveBeenCalled()
   })
