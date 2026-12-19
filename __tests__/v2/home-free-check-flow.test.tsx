@@ -181,6 +181,7 @@ describe("OT home free-check flow", () => {
     const fetchMock = jest.fn().mockResolvedValue({
       json: async () => ({
         success: true,
+        disclosure: CC_02,
         source: "Cook County Open Data - Parcel Sales",
         subject: {
           pin: "17-09-434-020-8064",
