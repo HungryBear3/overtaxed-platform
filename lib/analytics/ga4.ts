@@ -143,7 +143,48 @@ function single(params: URLSearchParams, key: string): string | null {
  * content are then each kept only if governed. `utm_term`, click ids and every
  * other parameter are dropped.
  */
+const pilotPairs = new Set([
+  "ot_202612_comparable_or_not_three_rounds:OT-23_hookA",
+  "ot_202612_comparable_or_not_three_rounds:OT-23_hookB",
+  "ot_202612_market_assessed_tax_bill:OT-02_hookA",
+  "ot_202612_market_assessed_tax_bill:OT-02_hookB",
+  "ot_202612_neighbor_lower_does_it_prove:OT-16_hookA",
+  "ot_202612_neighbor_lower_does_it_prove:OT-16_hookB",
+  "ot_202612_same_block_different_assessments:OT-06_hookA",
+  "ot_202612_same_block_different_assessments:OT-06_hookB"
+])
+function pilotQuery(params: URLSearchParams): string {
+  const source = single(params, "utm_source")
+  const campaign = single(params, "utm_campaign")
+  const content = single(params, "utm_content")
+  if (!source || !["tiktok", "facebook", "instagram", "youtube"].includes(source) ||
+      single(params, "utm_medium") !== "organic_video" || !campaign || !content ||
+      campaign.includes(":") || !pilotPairs.has(campaign + ":" + content)) return ""
+  return `?utm_source=${source}&utm_medium=organic_video&utm_campaign=${campaign}&utm_content=${content}`
+}
+
+// Retain only a validated pilot tuple for the immediate Free Check journey.
+export function pilotPageHref(href: string): string {
+  try {
+    const url = new URL(href)
+    const key = "ot.pilot.dec26"
+    const query = pilotQuery(url.searchParams)
+    if (url.pathname === "/" || [...url.searchParams.keys()].some(k => k.startsWith("utm_"))) {
+      sessionStorage.removeItem(key)
+      if (url.pathname === "/" && query) sessionStorage.setItem(key, JSON.stringify([Date.now(), query]))
+    } else if (url.pathname === "/check") {
+      const [at, saved] = JSON.parse(sessionStorage.getItem(key) || "[]")
+      const age = Date.now() - at
+      if (typeof at === "number" && age >= 0 && age < 1800000 && typeof saved === "string" &&
+          saved && pilotQuery(new URLSearchParams(saved)) === saved) return url.origin + url.pathname + saved
+    }
+  } catch { /* Storage unavailable: retain normal sanitization. */ }
+  return href
+}
+
 function governedCampaignQuery(params: URLSearchParams): string {
+  const pilot = pilotQuery(params)
+  if (pilot) return pilot
   const source = single(params, "utm_source")
   if (source === null || sourceIssues(source).length > 0) return ""
   const kept: Array<[string, string]> = [["utm_source", source]]
