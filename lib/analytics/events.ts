@@ -5,7 +5,7 @@
 
 import { trackMetaEvent, trackMetaCustomEvent } from "@/components/analytics/meta-pixel"
 import { trackGoogleAdsConversion } from "@/components/analytics/google-analytics"
-import { buildSanitizedPageContext, sanitizeGaEventParams } from "./ga4"
+import { pilotPageHref, buildSanitizedPageContext, sanitizeGaEventParams } from "./ga4"
 import { isServerOnlyEventName, validateBrowserFunnelEvent } from "./funnel-contract"
 import { getStoredUTMParams } from "./utm-tracking"
 import { isCheckoutBlockedReason, type CheckoutBlockedReason } from "./checkout-funnel"
@@ -35,7 +35,7 @@ export function trackGA4Event(eventName: string, params?: Record<string, unknown
   if (isServerOnlyEventName(eventName)) return
   if (typeof window !== "undefined" && window.gtag) {
     const pageContext = buildSanitizedPageContext({
-      locationHref: window.location.href,
+      locationHref: pilotPageHref(window.location.href),
       referrer: document.referrer,
     })
     window.gtag("event", eventName, sanitizeGaEventParams({ ...params, ...pageContext }))
