@@ -15,6 +15,12 @@ import { analytics } from "@/lib/analytics/events";
 import { isPreviewFreeCheckResponse } from "@/lib/analytics/free-check-funnel";
 import { CC_01, CC_02, CC_05, CC_10, CC_11, CC_12, cc08 } from "@/lib/copy/canonical";
 import {
+  SAME_DAY_REQUIRED_WITHIN_DAYS,
+  SERVING_AGE_CEILING_MS,
+  countyCalendarDay,
+  daysRemainingAtRenderTime,
+} from "@/lib/deadlines/official-source-state";
+import {
   FREE_COMPARISON_NO_CONCLUSION_TEXT,
   FREE_COMPARISON_UNAVAILABLE_TEXT,
   describeComparisonEvidence,
@@ -49,6 +55,8 @@ type WindowProvenance = { sourceUrl: string; retrievedAt: string };
 type ResultOutcome = FreeCheckOutcome;
 
 type Result = {
+  /** Identifies one check response. Unchanged when its window expires. */
+  checkId: number;
   address: string;
   township: string | null;
   windowStatus: WindowStatus;
@@ -58,6 +66,8 @@ type Result = {
   windowDaysRemaining: number | null;
   /** Official source and retrieval instant. Null suppresses every window date. */
   windowProvenance: WindowProvenance | null;
+  /** Instant (ms) at which every window claim must go. Null when none is shown. */
+  windowFreshUntil: number | null;
   windowCheckoutAllowed?: boolean;
   yourAssessed: number | null;
   compsAvg: number | null;
@@ -117,6 +127,8 @@ type RawCheckResult = Omit<Partial<Result>, "comps"> & {
     showDates?: boolean;
     sourceUrl?: string | null;
     retrievedAt?: string | null;
+    freshnessExpiresAt?: string | null;
+    showCountdown?: boolean | null;
     allowCheckout?: boolean | null;
   } | null;
   source?: string | null;
@@ -137,18 +149,18 @@ function formatIsoDateLabel(iso?: string | null): string | null {
   return d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
 }
 
-/**
- * Days remaining, derived at render rather than trusted from the payload.
- *
- * Null when there is no verified close date. It used to return 0 in that case,
- * which the countdown rendered as "0 days left" — a deadline claim, and the most
- * alarming one available, produced by the absence of a deadline.
- */
-function daysUntilIso(iso?: string | null): number | null {
-  if (!iso) return null;
-  const close = new Date(`${iso}T23:59:59`);
-  if (Number.isNaN(close.getTime())) return null;
-  return Math.max(0, Math.ceil((close.getTime() - Date.now()) / 86_400_000));
+/** Round-trips the calendar day so Feb 31 is refused rather than rolled forward. */
+function isCalendarDay(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const ms = Date.parse(`${value}T00:00:00Z`);
+  return !Number.isNaN(ms) && new Date(ms).toISOString().slice(0, 10) === value;
+}
+
+/** A zoned instant on a real calendar day, in ms, or null. */
+function parseZonedInstant(value: unknown): number | null {
+  if (typeof value !== "string" || !ISO_INSTANT.test(value) || !isCalendarDay(value.slice(0, 10))) return null;
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? null : ms;
 }
 
 const ASSESSOR_SOURCE_NAME = "Cook County Assessor";
@@ -167,13 +179,10 @@ function windowProvenanceFrom(aw: RawCheckResult["appealWindowStatus"]): WindowP
   if (aw?.showDates !== true || aw.pendingReason !== null) return null;
   const { sourceUrl, retrievedAt } = aw;
   if (typeof sourceUrl !== "string" || typeof retrievedAt !== "string") return null;
-  if (!ISO_INSTANT.test(retrievedAt)) return null;
-  const retrievedMs = Date.parse(retrievedAt);
-  if (Number.isNaN(retrievedMs) || retrievedMs > Date.now() + RETRIEVAL_CLOCK_SKEW_MS) return null;
-  // Round-trip the calendar day so Feb 31 is refused rather than rolled forward.
-  const day = retrievedAt.slice(0, 10);
-  const dayMs = Date.parse(`${day}T00:00:00Z`);
-  if (Number.isNaN(dayMs) || new Date(dayMs).toISOString().slice(0, 10) !== day) return null;
+  const retrievedMs = parseZonedInstant(retrievedAt);
+  if (retrievedMs === null || retrievedMs > Date.now() + RETRIEVAL_CLOCK_SKEW_MS) return null;
+  // One malformed date discredits the pair, as it does in the canonical state.
+  if (![aw.openDate, aw.closeDate].every((date) => date == null || isCalendarDay(date))) return null;
   try {
     const url = new URL(sourceUrl);
     if (url.protocol !== "https:" || url.username || url.password || url.port || !ASSESSOR_HOSTS.has(url.hostname)) return null;
@@ -181,6 +190,37 @@ function windowProvenanceFrom(aw: RawCheckResult["appealWindowStatus"]): WindowP
     return null;
   }
   return { sourceUrl, retrievedAt };
+}
+
+/**
+ * The instant at which a sourced window view goes stale, or null if it already is.
+ *
+ * That is the canonical expiry or the next Chicago midnight, whichever is first,
+ * and never later than one serving period from now, so a slow visitor clock
+ * cannot stretch it. A missing or malformed expiry is treated as stale.
+ */
+function windowFreshUntilFrom(
+  aw: NonNullable<RawCheckResult["appealWindowStatus"]>,
+  retrievedAt: string,
+): number | null {
+  const now = Date.now();
+  const expiresMs = parseZonedInstant(aw.freshnessExpiresAt);
+  if (expiresMs === null || expiresMs <= now) return null;
+
+  // The canonical same-day rule: open or near windows need a retrieval from today.
+  const today = countyCalendarDay(now);
+  const nowIso = new Date(now).toISOString();
+  const near = [aw.openDate, aw.closeDate].some((date) => {
+    const days = date ? daysRemainingAtRenderTime(date, nowIso) : null;
+    return days !== null && days <= SAME_DAY_REQUIRED_WITHIN_DAYS;
+  });
+  if ((aw.status === "open" || near) && countyCalendarDay(Date.parse(retrievedAt)) !== today) return null;
+
+  const until = Math.min(expiresMs, now + SERVING_AGE_CEILING_MS);
+  if (countyCalendarDay(until) === today) return until;
+  // Chicago's offset is a whole number of hours, so a midnight crossed within
+  // the last 15 minutes is the most recent top of the hour, DST included.
+  return Math.floor(until / 3_600_000) * 3_600_000;
 }
 
 /** County-local reading of the instant; the exact value stays in `dateTime`. */
@@ -196,6 +236,8 @@ function formatRetrievedAt(retrievedAt: string): string {
   });
 }
 
+let lastCheckId = 0;
+
 function normalizeCheckResult(
   raw?: RawCheckResult | null,
   preview = true,
@@ -205,9 +247,17 @@ function normalizeCheckResult(
   const subject = r.subject;
   const aw = r.appealWindowStatus;
   const township = aw?.township ?? subject?.township ?? r.township ?? null;
-  // A date without a valid source and retrieval time is not shown at all.
-  const windowProvenance = windowProvenanceFrom(aw);
-  const closeLabel = windowProvenance ? formatIsoDateLabel(aw?.closeDate) : null;
+  // A date without a valid source, retrieval time and unexpired freshness is
+  // not shown at all.
+  const sourced = windowProvenanceFrom(aw);
+  const windowFreshUntil = sourced && aw ? windowFreshUntilFrom(aw, sourced.retrievedAt) : null;
+  const windowProvenance = windowFreshUntil === null ? null : sourced;
+  // Chicago calendar days: 0 on the final filing day, null once it has passed.
+  const closeDaysLeft =
+    windowProvenance && aw?.closeDate
+      ? daysRemainingAtRenderTime(aw.closeDate, new Date().toISOString())
+      : null;
+  const closeLabel = closeDaysLeft !== null ? formatIsoDateLabel(aw?.closeDate) : null;
   const openLabel = windowProvenance ? formatIsoDateLabel(aw?.openDate) : null;
 
   // Unrecognized statuses resolve to "unknown". This previously resolved to
@@ -218,7 +268,7 @@ function normalizeCheckResult(
       ? aw.status
       : "unknown";
 
-  const verifiedOpen = status === "open" && Boolean(aw?.closeDate);
+  const verifiedOpen = status === "open" && closeDaysLeft !== null;
 
   // CC-02 must arrive exactly. Missing, null or altered disclosure means the
   // payload did not come from a build that agrees with the copy contract, so
@@ -243,15 +293,18 @@ function normalizeCheckResult(
   };
 
   return {
+    checkId: ++lastCheckId,
     address: subject
       ? [subject.address, subject.city, subject.zipCode].filter(Boolean).join(", ")
       : (r.address ?? "This property"),
     township,
     windowStatus: status,
-    windowCheckoutAllowed: status === "open" && aw?.pendingReason === null && aw?.showDates === true && aw?.allowCheckout === true,
+    windowFreshUntil,
+    windowCheckoutAllowed: verifiedOpen && aw?.pendingReason === null && aw?.showDates === true && aw?.allowCheckout === true,
     windowCloses: closeLabel && township ? `${township} window closes ${closeLabel}` : null,
     windowOpens: openLabel ? `Opens ${openLabel}` : null,
-    windowDaysRemaining: verifiedOpen && windowProvenance ? daysUntilIso(aw?.closeDate) : null,
+    // The date may be shown without the countdown; the countdown needs its own permission.
+    windowDaysRemaining: verifiedOpen && aw?.showCountdown === true ? closeDaysLeft : null,
     windowProvenance,
     yourAssessed: disclosureTrusted ? asFiniteNumber(subject?.assessedTotalValue ?? r.yourAssessed) : null,
     compsAvg: disclosureTrusted ? asFiniteNumber(r.avgComparableAssessedValue ?? r.compsAvg) : null,
@@ -276,6 +329,25 @@ function normalizeCheckResult(
     preview,
     submittedInput: submittedInput.trim(),
     source: typeof r.source === "string" ? r.source : undefined,
+  };
+}
+
+/**
+ * The same result with every window claim removed.
+ *
+ * This replaces the stored result rather than hiding it at render, so nothing
+ * is left for a clock rollback to bring back. Only a new check restores a window.
+ */
+function withoutWindowAuthority(result: Result): Result {
+  return {
+    ...result,
+    windowStatus: "unknown",
+    windowCloses: null,
+    windowOpens: null,
+    windowDaysRemaining: null,
+    windowProvenance: null,
+    windowFreshUntil: null,
+    windowCheckoutAllowed: false,
   };
 }
 
@@ -373,8 +445,8 @@ function TownshipDeadline({
 }) {
   // A day count is only meaningful beside a verified close date. Without one,
   // urgency is a claim about a schedule we have not read.
-  const verified =
-    status === "open" && closeDate !== null && daysRemaining !== null;
+  const dated = status === "open" && closeDate !== null;
+  const verified = dated && daysRemaining !== null;
 
   let tier: "info" | "urgent" | "soon" | "future" | "unknown" = "unknown";
   if (status === "upcoming") tier = "future";
@@ -386,7 +458,7 @@ function TownshipDeadline({
   const stickyClass = sticky && tier === "urgent" ? "is-sticky" : "";
 
   // CC-08 accompanies a date that is actually on screen, and only then.
-  const showsDate = verified || (status === "upcoming" && Boolean(closeDate ?? openDate));
+  const showsDate = dated || (status === "upcoming" && Boolean(closeDate ?? openDate));
 
   return (
     <>
@@ -408,6 +480,8 @@ function TownshipDeadline({
             <strong>{daysRemaining! <= 0 ? "Closes today" : `${daysRemaining} day${daysRemaining === 1 ? "" : "s"}`}</strong>
             <span>{daysRemaining! <= 0 ? "appeal window closes" : "until close"}</span>
           </>
+        ) : dated ? (
+          <><strong>Open</strong><span>Appeal window open</span></>
         ) : (
           <><strong>No verified date</strong><span>Confirm with the county</span></>
         )}
@@ -955,7 +1029,9 @@ function HeroCheckResult({
       {!result.preview && result.source === 'Cook County Open Data' && (result.comparisonBrief || result.comparisonUnavailable) && (
         <KeepCheck brief={result.comparisonBrief} shortfall={result.comparisonShortfallProven === true} provenance={result.comparisonProvenance} pins={result.comparablePins} />
       )}
-      {!result.preview && !canOffer && <FollowupSignup result={result} />}
+      {/* Both signup positions share one key, so an offer that expires while
+          someone is typing keeps their input. A new check gets a new key. */}
+      {!result.preview && !canOffer && <FollowupSignup key={`followup-${result.checkId}`} result={result} />}
       {canOffer ? (
         <>
           {/* One option, because one is offered. The Done-For-You and
@@ -984,7 +1060,7 @@ function HeroCheckResult({
         </div>
       )}
       {!result.preview && canOffer && (
-        <FollowupSignup result={result} />
+        <FollowupSignup key={`followup-${result.checkId}`} result={result} />
       )}
     </div>
   );
@@ -1842,6 +1918,31 @@ export default function HomePage({ neutralReport = false }: { neutralReport?: bo
   const [attempted, setAttempted] = useState(false);
   const markAttempted = useCallback(() => setAttempted(true), []);
   const suppressSamples = attempted || result !== null || checkError !== "";
+
+  // A page left open must not keep showing a window it can no longer vouch for.
+  // The timer covers an awake tab; the events cover one whose timers were
+  // suspended. Nothing is refetched.
+  useEffect(() => {
+    if (!result || result.windowFreshUntil === null) return;
+    const freshUntil = result.windowFreshUntil;
+    const expire = () =>
+      setResult((current) => (current === result ? withoutWindowAuthority(result) : current));
+    const recheck = () => {
+      const left = freshUntil - Date.now();
+      // More time left than was ever granted means the clock moved backwards.
+      if (left <= 0 || left > SERVING_AGE_CEILING_MS + RETRIEVAL_CLOCK_SKEW_MS) expire();
+    };
+    const timer = setTimeout(expire, Math.max(0, freshUntil - Date.now()));
+    window.addEventListener("focus", recheck);
+    window.addEventListener("pageshow", recheck);
+    document.addEventListener("visibilitychange", recheck);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("focus", recheck);
+      window.removeEventListener("pageshow", recheck);
+      document.removeEventListener("visibilitychange", recheck);
+    };
+  }, [result]);
 
   useEffect(() => {
     function handleIntent(event: Event) {

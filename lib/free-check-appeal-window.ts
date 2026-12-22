@@ -47,6 +47,8 @@ export type FreeCheckAppealWindowStatus = {
   sourceUrl?: string | null;
   /** The instant the source was actually retrieved. */
   retrievedAt?: string | null;
+  /** When this view stops being servable. Copied, never extended; null when unavailable. */
+  freshnessExpiresAt?: string | null;
   /** Never true for a township established by name or slug alone. */
   allowCheckout: boolean;
   /** Render capabilities copied from the canonical projection. */
@@ -71,6 +73,7 @@ function fromProjection(
       filingUrl,
       note: `${projection.notice} Check ${ASSESSOR_CALENDAR_URL} for your township's exact appeal dates.`,
       pendingReason: projection.reason,
+      freshnessExpiresAt: null,
       sourceUrl: null,
       retrievedAt: null,
       allowCheckout: false,
@@ -91,6 +94,7 @@ function fromProjection(
     pendingReason: null,
     sourceUrl: projection.officialSourceUrl,
     retrievedAt: projection.retrievedAt,
+    freshnessExpiresAt: projection.freshnessExpiresAt,
     allowCheckout: projection.allowCheckout,
     showDates: projection.showDates,
     showCountdown: projection.showCountdown,
@@ -119,6 +123,7 @@ export function getFreeCheckAppealWindowStatus(
       filingUrl,
       note: null,
       pendingReason: "township_unresolved",
+      freshnessExpiresAt: null,
       sourceUrl: null,
       retrievedAt: null,
       allowCheckout: false,

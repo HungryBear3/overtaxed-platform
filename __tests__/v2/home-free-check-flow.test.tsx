@@ -2,9 +2,19 @@
  * @jest-environment jsdom
  */
 import React from "react";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import HomePage from "@/components/ot-design/HomePage";
 import { CC_02 } from "@/lib/copy/canonical";
+
+/** Noon in Chicago, inside the fictional open windows below. */
+const FIXTURE_NOW = new Date("2026-06-15T17:00:00.000Z");
+/** FICTIONAL provenance, fresh at FIXTURE_NOW. Nothing was retrieved from the county. */
+const FRESH_SOURCE = {
+  sourceUrl: "https://www.cookcountyassessoril.gov/assessment-calendar-and-deadlines",
+  retrievedAt: "2026-06-15T16:55:00.000Z",
+  freshnessExpiresAt: "2026-06-15T17:15:00.000Z",
+};
+const originalFetch = global.fetch;
 
 const apiResultWithLegacyField = {
   address: "Sample result — not your submitted address",
@@ -24,6 +34,33 @@ describe("OT home free-check flow", () => {
   beforeEach(() => {
     jest.restoreAllMocks();
     Object.defineProperty(window, "scrollTo", { value: jest.fn(), writable: true });
+    // Only the date is frozen. Real timers keep waitFor and React scheduling as they were.
+    jest.useFakeTimers({
+      now: FIXTURE_NOW,
+      doNotFake: [
+        "hrtime",
+        "nextTick",
+        "performance",
+        "queueMicrotask",
+        "requestAnimationFrame",
+        "cancelAnimationFrame",
+        "requestIdleCallback",
+        "cancelIdleCallback",
+        "setImmediate",
+        "clearImmediate",
+        "setInterval",
+        "clearInterval",
+        "setTimeout",
+        "clearTimeout",
+      ],
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    jest.restoreAllMocks();
+    jest.useRealTimers();
+    global.fetch = originalFetch;
   });
 
   function mockPreviewFetch() {
@@ -113,6 +150,8 @@ describe("OT home free-check flow", () => {
       potentialOverpayment3Year: 4341,
       appealWindowStatus: {
         pendingReason: null, showDates: true, allowCheckout: true,
+        showCountdown: true,
+        ...FRESH_SOURCE,
         township: "Lake View",
         status: "open",
         openDate: "2026-05-28",
@@ -158,7 +197,19 @@ describe("OT home free-check flow", () => {
       avgComparableAssessedValue: 35100,
       equityRatio: 12.2,
       potentialOverpaymentPerYear: 1447,
-      appealWindowStatus: { township: "Lake View", status: "open", closeDate: "2026-09-01" },
+      // The window itself is sourced, fresh and permits checkout, so only the
+      // contradictory outcome can withhold the offer.
+      appealWindowStatus: {
+        township: "Lake View",
+        status: "open",
+        openDate: "2026-05-28",
+        closeDate: "2026-09-01",
+        pendingReason: null,
+        showDates: true,
+        showCountdown: true,
+        allowCheckout: true,
+        ...FRESH_SOURCE,
+      },
     });
 
     render(<HomePage />);
@@ -174,6 +225,7 @@ describe("OT home free-check flow", () => {
     expect(result.getByText("We could not complete this check.")).toBeTruthy();
     expect(result.queryByText("$42,500")).toBeNull();
     expect(result.queryByText("$35,100")).toBeNull();
+    expect((panel as HTMLElement).querySelector('a[href="/checkout?plan=diy"]')).toBeNull();
     expect(result.queryByText(/DIY Appeal Packet \$69/)).toBeNull();
   });
 
@@ -211,7 +263,13 @@ describe("OT home free-check flow", () => {
         appealWindowStatus: {
           township: "South Chicago",
           status: "closed",
+          openDate: "2026-03-02",
           closeDate: "2026-04-01",
+          pendingReason: null,
+          showDates: true,
+          showCountdown: false,
+          allowCheckout: false,
+          ...FRESH_SOURCE,
         },
       }),
     });
@@ -331,6 +389,12 @@ describe("OT home free-check flow", () => {
         status: "upcoming",
         openDate: "2028-05-08",
         closeDate: "2028-06-12",
+        // Sourced and fresh, so "upcoming" is what withholds the countdown.
+        pendingReason: null,
+        showDates: true,
+        showCountdown: true,
+        allowCheckout: false,
+        ...FRESH_SOURCE,
       },
       source: "Cook County Open Data - Parcel Sales",
     });

@@ -8,7 +8,34 @@ import { canonicalFreeCheckOutcome } from '@/lib/free-check-outcome-contract'
 import { CC_02 } from '@/lib/copy/canonical'
 import { NEUTRAL_REPORT_NAME, NEUTRAL_REPORT_LIMITS } from '@/lib/copy/neutral-report'
 
-const open = { township: 'Lake View', status: 'open', openDate: '2026-09-01', closeDate: '2026-09-30', filingUrl: 'https://www.cookcountyassessoril.gov/online-appeals', note: null, pendingReason: null, showDates: true, allowCheckout: true, allowDeadlineCta: true, allowReminderSignup: false }
+/** Noon in Chicago, inside the fictional window below and on the retrieval day. */
+const FIXTURE_NOW = new Date('2026-09-15T17:00:00.000Z')
+const originalFetch = global.fetch
+/** Only the date is frozen. Real timers keep waitFor and React scheduling as they were. */
+function freezeDate() {
+  jest.useFakeTimers({
+    now: FIXTURE_NOW,
+    doNotFake: [
+      'hrtime',
+      'nextTick',
+      'performance',
+      'queueMicrotask',
+      'requestAnimationFrame',
+      'cancelAnimationFrame',
+      'requestIdleCallback',
+      'cancelIdleCallback',
+      'setImmediate',
+      'clearImmediate',
+      'setInterval',
+      'clearInterval',
+      'setTimeout',
+      'clearTimeout',
+    ],
+  })
+}
+
+// FICTIONAL window, complete and fresh at FIXTURE_NOW. Nothing was retrieved from the county.
+const open = { township: 'Lake View', status: 'open', openDate: '2026-09-01', closeDate: '2026-09-30', filingUrl: 'https://www.cookcountyassessoril.gov/online-appeals', note: null, pendingReason: null, sourceUrl: 'https://www.cookcountyassessoril.gov/assessment-calendar-and-deadlines', retrievedAt: '2026-09-15T16:55:00.000Z', freshnessExpiresAt: '2026-09-15T17:15:00.000Z', showDates: true, showCountdown: true, allowCheckout: true, allowDeadlineCta: true, allowReminderSignup: false }
 function fixture(patch: Record<string, unknown> = {}): Result {
   return {
     success: true, disclosure: CC_02,
@@ -40,8 +67,8 @@ function expectDisclosure(panel: HTMLElement) {
 function expectNoOffer(panel: HTMLElement) {
   expect(panel.querySelectorAll('a[href^="/checkout"],a[href^="/auth/signup"],a[href="/pricing"]')).toHaveLength(0)
 }
-beforeEach(() => { Object.defineProperty(window, 'scrollTo', { value: jest.fn(), writable: true }); sessionStorage.clear() })
-afterEach(() => { cleanup(); jest.restoreAllMocks() })
+beforeEach(() => { Object.defineProperty(window, 'scrollTo', { value: jest.fn(), writable: true }); sessionStorage.clear(); freezeDate() })
+afterEach(() => { cleanup(); jest.restoreAllMocks(); jest.useRealTimers(); global.fetch = originalFetch })
 
 describe('OT qualified offer: offline synthetic component integration', () => {
   test('qualified canonical verified-open homepage offers neutral $69 with math/source disclosure', async () => {

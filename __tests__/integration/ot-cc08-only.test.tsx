@@ -50,6 +50,8 @@ async function resultPanel(windowOverrides: Record<string, unknown>) {
       pendingReason: null,
       showDates: true,
       allowCheckout: false,
+      showCountdown: true,
+      freshnessExpiresAt: hoursFromNow(0.25),
       ...windowOverrides,
     },
     source: 'Cook County Open Data',
@@ -132,7 +134,34 @@ function identity(now: Date): TownshipResolution {
   }
 }
 
+/** Noon in Chicago, so every fixture below is a same-day, unexpired retrieval. */
+const FIXTURE_NOW = new Date('2026-01-02T18:00:00.000Z')
+
+afterEach(() => {
+  jest.useRealTimers()
+})
+
 beforeEach(() => {
+  // Only the date is frozen. Real timers keep waitFor and React scheduling as they were.
+  jest.useFakeTimers({
+    now: FIXTURE_NOW,
+    doNotFake: [
+      'hrtime',
+      'nextTick',
+      'performance',
+      'queueMicrotask',
+      'requestAnimationFrame',
+      'cancelAnimationFrame',
+      'requestIdleCallback',
+      'cancelIdleCallback',
+      'setImmediate',
+      'clearImmediate',
+      'setInterval',
+      'clearInterval',
+      'setTimeout',
+      'clearTimeout',
+    ],
+  })
   Object.defineProperty(window, 'scrollTo', { value: jest.fn(), writable: true, configurable: true })
 })
 
@@ -200,8 +229,7 @@ describe('free-check window view carries the projection provenance', () => {
 })
 
 describe('informational window view rendered by the homepage', () => {
-  // The countdown on this tier is a known, separate limitation and is
-  // deliberately not asserted either way.
+  // This tier never permits a countdown. That is asserted in ot-clock.test.tsx.
   it('keeps the open date, source and retrieval instant intact', async () => {
     const now = new Date()
     const view = windowModuleOver(fictionalSnapshot(now.toISOString())).getFreeCheckAppealWindowStatus(TOWNSHIP, now)
@@ -263,7 +291,7 @@ describe('informational window view rendered by the homepage', () => {
 describe('homepage township deadline provenance', () => {
   it('shows the date and countdown with CC-08, the source link and the exact retrieval instant', async () => {
     const retrievedAt = hoursFromNow(-1)
-    const { strip, provenance, canonical, time } = await resultPanel({ sourceUrl: SOURCE, retrievedAt })
+    const { strip, provenance, canonical, time } = await resultPanel({ sourceUrl: SOURCE, retrievedAt, showCountdown: true })
 
     expect(strip.textContent).toContain('Lake View window closes Dec 31, 2099')
     expect(strip.textContent).toContain('until close')
