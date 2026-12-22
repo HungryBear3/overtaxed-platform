@@ -9,13 +9,43 @@ import { CC_02, CC_05 } from '@/lib/copy/canonical'
 import { NEUTRAL_REPORT_NAME, NEUTRAL_REPORT_PRICE } from '@/lib/copy/neutral-report'
 import { freeComparisonBrief } from '@/lib/free-check-comparison-contract'
 import {
-  METRIC, OPEN_WINDOW, OTHER_PIN, SUBJECT_PIN, numericResult, outcomeFor, shortfallResult, supportiveResult, withSubject,
+  METRIC, OPEN_WINDOW as UNSOURCED_WINDOW, OTHER_PIN, SUBJECT_PIN, numericResult, outcomeFor, shortfallResult, supportiveResult, withSubject,
 } from './fixtures'
+
+/** Noon in Chicago, inside the synthetic window. */
+const FIXTURE_NOW = '2026-12-22T18:00:00.000Z'
+/** The shared synthetic window plus the provenance and freshness the homepage requires. */
+const OPEN_WINDOW = {
+  ...UNSOURCED_WINDOW,
+  sourceUrl: 'https://www.cookcountyassessoril.gov/assessment-calendar-and-deadlines',
+  retrievedAt: '2026-12-22T17:55:00.000Z',
+  freshnessExpiresAt: '2026-12-22T18:15:00.000Z',
+}
 
 const brief = freeComparisonBrief(METRIC as any)
 let completed: jest.SpyInstance
 
 beforeEach(() => {
+  // Only Date is frozen. Real timers keep flush, FileReader and React scheduling as they were.
+  jest.useFakeTimers({
+    now: new Date(FIXTURE_NOW),
+    doNotFake: [
+      'hrtime',
+      'nextTick',
+      'performance',
+      'queueMicrotask',
+      'requestAnimationFrame',
+      'cancelAnimationFrame',
+      'requestIdleCallback',
+      'cancelIdleCallback',
+      'setImmediate',
+      'clearImmediate',
+      'setInterval',
+      'clearInterval',
+      'setTimeout',
+      'clearTimeout',
+    ],
+  })
   completed = jest.spyOn(analytics as any, 'freeCheckCompleted').mockImplementation(() => undefined)
   jest.spyOn(analytics as any, 'freeCheckStarted').mockImplementation(() => undefined)
   ;(window as any).scrollTo = jest.fn()
@@ -25,6 +55,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   cleanup()
+  jest.useRealTimers()
   jest.restoreAllMocks()
   delete (globalThis as any).fetch
 })
@@ -218,6 +249,8 @@ describe('offer eligibility unchanged', () => {
     expect(text(offer(yes.hero))).toBe(`${NEUTRAL_REPORT_NAME} ${NEUTRAL_REPORT_PRICE}`)
     yes.unmount()
     const no = await heroSubmit(supportiveResult({ ...OPEN_WINDOW, allowCheckout: false }))
+    // The window is otherwise valid and fresh, so allowCheckout alone withholds the offer.
+    expect(no.hero.querySelector('[data-testid="township-deadline-provenance"]')).not.toBeNull()
     expect(offer(no.hero)).toBeNull()
   })
 })
