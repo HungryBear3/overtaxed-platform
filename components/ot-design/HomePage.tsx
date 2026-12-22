@@ -13,7 +13,7 @@ import {
 } from "@/components/ot-design/SiteChrome";
 import { analytics } from "@/lib/analytics/events";
 import { isPreviewFreeCheckResponse } from "@/lib/analytics/free-check-funnel";
-import { CC_01, CC_02, CC_05, CC_10, CC_11, CC_12 } from "@/lib/copy/canonical";
+import { CC_01, CC_02, CC_05, CC_10, CC_11, CC_12, cc08 } from "@/lib/copy/canonical";
 import {
   FREE_COMPARISON_NO_CONCLUSION_TEXT,
   FREE_COMPARISON_UNAVAILABLE_TEXT,
@@ -44,6 +44,8 @@ import { NEUTRAL_REPORT_LIMITS, NEUTRAL_REPORT_NAME, NEUTRAL_REPORT_PRICE, NEUTR
 
 type WindowStatus = "open" | "closed" | "upcoming" | "unknown";
 
+type WindowProvenance = { sourceUrl: string; retrievedAt: string };
+
 type ResultOutcome = FreeCheckOutcome;
 
 type Result = {
@@ -54,6 +56,8 @@ type Result = {
   windowOpens: string | null;
   /** Null unless the window verified open. Never defaulted. */
   windowDaysRemaining: number | null;
+  /** Official source and retrieval instant. Null suppresses every window date. */
+  windowProvenance: WindowProvenance | null;
   windowCheckoutAllowed?: boolean;
   yourAssessed: number | null;
   compsAvg: number | null;
@@ -111,6 +115,8 @@ type RawCheckResult = Omit<Partial<Result>, "comps"> & {
     closeDate?: string | null;
     pendingReason?: string | null;
     showDates?: boolean;
+    sourceUrl?: string | null;
+    retrievedAt?: string | null;
     allowCheckout?: boolean | null;
   } | null;
   source?: string | null;
@@ -145,6 +151,51 @@ function daysUntilIso(iso?: string | null): number | null {
   return Math.max(0, Math.ceil((close.getTime() - Date.now()) / 86_400_000));
 }
 
+const ASSESSOR_SOURCE_NAME = "Cook County Assessor";
+const ASSESSOR_HOSTS = new Set(["cookcountyassessoril.gov", "www.cookcountyassessoril.gov"]);
+const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+/** Tolerates a slightly slow visitor clock, not a fabricated retrieval time. */
+const RETRIEVAL_CLOCK_SKEW_MS = 5 * 60_000;
+
+/**
+ * The payload's own window provenance, or null. Nothing here is defaulted.
+ *
+ * This checks that the payload names a source and an instant we can show. It
+ * does not prove the county page was fetched; the canonical projector owns that.
+ */
+function windowProvenanceFrom(aw: RawCheckResult["appealWindowStatus"]): WindowProvenance | null {
+  if (aw?.showDates !== true || aw.pendingReason !== null) return null;
+  const { sourceUrl, retrievedAt } = aw;
+  if (typeof sourceUrl !== "string" || typeof retrievedAt !== "string") return null;
+  if (!ISO_INSTANT.test(retrievedAt)) return null;
+  const retrievedMs = Date.parse(retrievedAt);
+  if (Number.isNaN(retrievedMs) || retrievedMs > Date.now() + RETRIEVAL_CLOCK_SKEW_MS) return null;
+  // Round-trip the calendar day so Feb 31 is refused rather than rolled forward.
+  const day = retrievedAt.slice(0, 10);
+  const dayMs = Date.parse(`${day}T00:00:00Z`);
+  if (Number.isNaN(dayMs) || new Date(dayMs).toISOString().slice(0, 10) !== day) return null;
+  try {
+    const url = new URL(sourceUrl);
+    if (url.protocol !== "https:" || url.username || url.password || url.port || !ASSESSOR_HOSTS.has(url.hostname)) return null;
+  } catch {
+    return null;
+  }
+  return { sourceUrl, retrievedAt };
+}
+
+/** County-local reading of the instant; the exact value stays in `dateTime`. */
+function formatRetrievedAt(retrievedAt: string): string {
+  return new Date(retrievedAt).toLocaleString("en-US", {
+    timeZone: "America/Chicago",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZoneName: "short",
+  });
+}
+
 function normalizeCheckResult(
   raw?: RawCheckResult | null,
   preview = true,
@@ -154,8 +205,10 @@ function normalizeCheckResult(
   const subject = r.subject;
   const aw = r.appealWindowStatus;
   const township = aw?.township ?? subject?.township ?? r.township ?? null;
-  const closeLabel = formatIsoDateLabel(aw?.closeDate);
-  const openLabel = formatIsoDateLabel(aw?.openDate);
+  // A date without a valid source and retrieval time is not shown at all.
+  const windowProvenance = windowProvenanceFrom(aw);
+  const closeLabel = windowProvenance ? formatIsoDateLabel(aw?.closeDate) : null;
+  const openLabel = windowProvenance ? formatIsoDateLabel(aw?.openDate) : null;
 
   // Unrecognized statuses resolve to "unknown". This previously resolved to
   // "open" — the one value that unlocks the deadline CTA — so a status the
@@ -198,7 +251,8 @@ function normalizeCheckResult(
     windowCheckoutAllowed: status === "open" && aw?.pendingReason === null && aw?.showDates === true && aw?.allowCheckout === true,
     windowCloses: closeLabel && township ? `${township} window closes ${closeLabel}` : null,
     windowOpens: openLabel ? `Opens ${openLabel}` : null,
-    windowDaysRemaining: verifiedOpen ? daysUntilIso(aw?.closeDate) : null,
+    windowDaysRemaining: verifiedOpen && windowProvenance ? daysUntilIso(aw?.closeDate) : null,
+    windowProvenance,
     yourAssessed: disclosureTrusted ? asFiniteNumber(subject?.assessedTotalValue ?? r.yourAssessed) : null,
     compsAvg: disclosureTrusted ? asFiniteNumber(r.avgComparableAssessedValue ?? r.compsAvg) : null,
     assessmentLevel: disclosureTrusted ? asFiniteNumber(r.equityRatio ?? r.assessmentLevel) : null,
@@ -307,6 +361,7 @@ function TownshipDeadline({
   openDate,
   status = "unknown",
   sticky = false,
+  provenance = null,
 }: {
   township: string | null;
   daysRemaining: number | null;
@@ -314,6 +369,7 @@ function TownshipDeadline({
   openDate?: string | null;
   status?: WindowStatus;
   sticky?: boolean;
+  provenance?: WindowProvenance | null;
 }) {
   // A day count is only meaningful beside a verified close date. Without one,
   // urgency is a claim about a schedule we have not read.
@@ -329,7 +385,11 @@ function TownshipDeadline({
 
   const stickyClass = sticky && tier === "urgent" ? "is-sticky" : "";
 
+  // CC-08 accompanies a date that is actually on screen, and only then.
+  const showsDate = verified || (status === "upcoming" && Boolean(closeDate ?? openDate));
+
   return (
+    <>
     <div
       className={`ot-deadline ot-deadline-${tier} ${stickyClass}`}
       role="status"
@@ -342,7 +402,7 @@ function TownshipDeadline({
         {status === "closed" ? (
           <><strong>Closed</strong><span>Appeal window closed</span></>
         ) : status === "upcoming" ? (
-          <><strong>Not open yet</strong><span>{openDate ?? "Opening date not published"}</span></>
+          <><strong>Not open yet</strong><span>{openDate ?? (provenance ? "Opening date not published" : "Opening date not verified")}</span></>
         ) : verified ? (
           <>
             <strong>{daysRemaining! <= 0 ? "Closes today" : `${daysRemaining} day${daysRemaining === 1 ? "" : "s"}`}</strong>
@@ -353,7 +413,7 @@ function TownshipDeadline({
         )}
       </div>
       <div className="ot-deadline-r">
-        {verified || status === "upcoming" ? (
+        {showsDate ? (
           closeDate ?? openDate ?? ""
         ) : (
           <a
@@ -366,6 +426,17 @@ function TownshipDeadline({
         )}
       </div>
     </div>
+    {provenance && showsDate && (
+      <div className="ot-result-altline" role="note" data-testid="township-deadline-provenance">
+        <span data-testid="township-deadline-cc08">
+          {cc08({ source: ASSESSOR_SOURCE_NAME, timestamp: formatRetrievedAt(provenance.retrievedAt) })}
+        </span>{" "}
+        <a href={provenance.sourceUrl} target="_blank" rel="noopener noreferrer">View the official source</a>
+        {" \u00b7 Retrieved "}
+        <time dateTime={provenance.retrievedAt}>{formatRetrievedAt(provenance.retrievedAt)}</time>
+      </div>
+    )}
+    </>
   );
 }
 
@@ -878,6 +949,7 @@ function HeroCheckResult({
         closeDate={result.windowCloses}
         openDate={result.windowOpens}
         status={result.windowStatus}
+        provenance={result.windowProvenance}
       />
 
       {!result.preview && result.source === 'Cook County Open Data' && (result.comparisonBrief || result.comparisonUnavailable) && (
