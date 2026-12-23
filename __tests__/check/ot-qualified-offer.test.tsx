@@ -109,6 +109,24 @@ describe('OT qualified offer: offline synthetic component integration', () => {
   test('contradictory qualified outcome plus unknown window fails closed on homepage', async () => {
     expectNoOffer(await home(fixture({ appealWindowStatus: { ...open, status: 'unknown', pendingReason: 'unverified', showDates: false, allowCheckout: false, allowDeadlineCta: false } })))
   })
+  test.each(['open', 'closed', 'upcoming'])('/check attributes each dated Assessor banner: %s', status => {
+    const dates = status === 'closed' ? { closeDate: '2026-09-14' } : status === 'upcoming' ? { openDate: '2026-09-16' } : {}
+    const { container } = render(<FreeCheckResult result={fixture({ appealWindowStatus: { ...open, ...dates, status } })} />)
+    expect(container.textContent).toContain('Deadline shown as published by Cook County Assessor and retrieved')
+    expect(container.querySelector('time')?.getAttribute('datetime')).toBe(open.retrievedAt)
+    expect(container.querySelector('a[href="' + open.sourceUrl + '"]')?.textContent).toContain('View the official source')
+  })
+  test('home does not assert a closed window after expiry', async () => {
+    const panel = await home(fixture({ appealWindowStatus: { ...open, status: 'closed', closeDate: '2026-09-14', freshnessExpiresAt: FIXTURE_NOW.toISOString() } }))
+    expect(panel.textContent).toContain('No verified date')
+    expect(panel.textContent).not.toContain('Appeal window closed')
+  })
+  test('home distinguishes a closed Assessor stage from Board of Review', async () => {
+    const panel = await home(fixture({ appealWindowStatus: { ...open, status: 'closed', closeDate: '2026-09-14' } }))
+    expect(panel.textContent).toContain('The Assessor window for Lake View is not open')
+    expect(panel.textContent).toContain('Board of Review')
+    expectNoOffer(panel)
+  })
   function expectWindowWithheld(container: HTMLElement) {
     expectNoOffer(container)
     expect(container.textContent).toContain('Appeal window dates not confirmed for Lake View')

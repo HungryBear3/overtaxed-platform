@@ -13,7 +13,7 @@ import {
 } from "@/components/ot-design/SiteChrome";
 import { analytics } from "@/lib/analytics/events";
 import { isPreviewFreeCheckResponse } from "@/lib/analytics/free-check-funnel";
-import { CC_01, CC_02, CC_05, CC_10, CC_11, CC_12, cc08 } from "@/lib/copy/canonical";
+import { CC_01, CC_02, CC_05, CC_10, CC_11, CC_12, cc08, cc16 } from "@/lib/copy/canonical";
 import {
   SAME_DAY_REQUIRED_WITHIN_DAYS,
   SERVING_AGE_CEILING_MS,
@@ -264,7 +264,7 @@ function normalizeCheckResult(
   // "open" — the one value that unlocks the deadline CTA — so a status the
   // client did not recognize became the most permissive state it had.
   const status: WindowStatus =
-    aw?.status === "open" || aw?.status === "closed" || aw?.status === "upcoming"
+    windowProvenance && (aw?.status === "open" || aw?.status === "closed" || aw?.status === "upcoming")
       ? aw.status
       : "unknown";
 
@@ -500,6 +500,13 @@ function TownshipDeadline({
         )}
       </div>
     </div>
+    {provenance && status === "closed" && township && (
+      <div className="ot-result-altline" role="note">
+        {cc16({ stage: "Assessor", township, source: ASSESSOR_SOURCE_NAME, timestamp: formatRetrievedAt(provenance.retrievedAt) })}{" "}
+        This check does not verify Board of Review dates.{" "}
+        <a href={provenance.sourceUrl} target="_blank" rel="noopener noreferrer">View the official source</a>
+      </div>
+    )}
     {provenance && showsDate && (
       <div className="ot-result-altline" role="note" data-testid="township-deadline-provenance">
         <span data-testid="township-deadline-cc08">

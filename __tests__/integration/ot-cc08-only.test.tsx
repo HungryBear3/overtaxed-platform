@@ -357,8 +357,8 @@ describe('homepage township deadline provenance', () => {
   ])('suppresses upcoming dates when %s', async (_label, overrides) => {
     const { strip, provenance } = await resultPanel({ status: 'upcoming', openDate: '2099-11-01', ...overrides() })
 
-    expect(strip.textContent).toContain('Not open yet')
-    expect(strip.textContent).toContain('Opening date not verified')
+    expect(strip.textContent).not.toContain('Not open yet')
+    expect(strip.textContent).toContain('No verified date')
     expect(strip.textContent).toContain('County calendar')
     expect(strip.textContent).not.toContain('2099')
     expect(provenance).toBeNull()

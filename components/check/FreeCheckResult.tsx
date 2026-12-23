@@ -7,7 +7,7 @@ import { isPreviewFreeCheckResponse } from "@/lib/analytics/free-check-funnel"
 import { useEffect, useMemo, useState } from "react"
 import Link from "next/link"
 
-import { CC_02, CC_05, CC_11, CC_12 } from "@/lib/copy/canonical"
+import { CC_02, CC_05, CC_11, CC_12, cc08 } from "@/lib/copy/canonical"
 import {
   DEFAULT_SOURCE_TTL_MS,
   SAME_DAY_REQUIRED_WITHIN_DAYS,
@@ -408,7 +408,7 @@ export function FreeCheckResult({ result }: Props) {
             <>
               <div>
                 <span className="inline-block bg-green-600 text-white text-xs font-bold px-2 py-0.5 rounded mr-2">OPEN NOW</span>
-                <span className="text-sm font-semibold text-green-900">{aw.township} appeal window is open</span>
+                <span className="text-sm font-semibold text-green-900">{aw.township} Assessor appeal window is open</span>
                 {aw.showDates && aw.closeDate && (
                   <span className="text-sm text-green-800 ml-1">· Deadline: {formatDate(aw.closeDate)}</span>
                 )}
@@ -432,7 +432,7 @@ export function FreeCheckResult({ result }: Props) {
           )}
           {windowVerified && aw.status === "upcoming" && (
             <div>
-              <span className="text-sm font-semibold text-blue-900">{aw.township} filing window is not yet open</span>
+              <span className="text-sm font-semibold text-blue-900">{aw.township} Assessor filing window is not yet open</span>
               {aw.showDates && aw.openDate && (
                 <span className="text-sm text-blue-800 ml-1">· Opens {formatDate(aw.openDate)}</span>
               )}
@@ -444,6 +444,16 @@ export function FreeCheckResult({ result }: Props) {
               <p className="text-sm text-blue-800">Cook County opens townships on a rolling schedule and we have not verified dates for this result. The Cook County Assessor publishes the official calendar.</p>
             </div>
           )}
+        </div>
+      )}
+
+      {windowVerified && aw?.sourceUrl && aw.retrievedAt && (
+        <div className="text-sm text-gray-700" role="note">
+          {cc08({ source: "Cook County Assessor", timestamp: new Date(aw.retrievedAt).toLocaleString("en-US", {
+            timeZone: "America/Chicago", dateStyle: "medium", timeStyle: "long",
+          }) })}{" "}
+          <a className="underline" href={aw.sourceUrl} target="_blank" rel="noopener noreferrer">View the official source</a>
+          <time className="sr-only" dateTime={aw.retrievedAt}>{aw.retrievedAt}</time>
         </div>
       )}
 
