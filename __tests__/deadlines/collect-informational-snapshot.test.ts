@@ -1,6 +1,6 @@
 /** @jest-environment node */
 import { createHash } from "node:crypto";
-import { collectInformationalSnapshot, MAX_ASSESSOR_HTML_BYTES } from "@/lib/deadlines/collect-informational-snapshot";
+import { collectInformationalSnapshot, collectOfficialDeadlineCapture, MAX_ASSESSOR_HTML_BYTES, sourceBodyForSnapshot } from "@/lib/deadlines/collect-informational-snapshot";
 import { INFORMATIONAL_SOURCE_URL as URL } from "@/lib/deadlines/informational-snapshot";
 import { TOWNSHIPS } from "@/lib/townships";
 jest.mock("server-only", () => ({}));
@@ -55,6 +55,43 @@ test.each(["text/html; charset=iso-8859-1", "text/html; charset=utf-8; charset=l
   const input = setup(Buffer.from("fixture"), 200, URL, mime);
   expect(await collectInformationalSnapshot(input)).toBeNull();
   expect(input.parseHtml).not.toHaveBeenCalled();
+});
+const BEFORE_MIDNIGHT = "2027-01-01T05:59:59.999Z";
+const CHICAGO_MIDNIGHT = "2027-01-01T06:00:00.000Z";
+test.each([[BEFORE_MIDNIGHT, 2026], [CHICAGO_MIDNIGHT, 2027]] as const)("collection at %s requests Chicago year %s", async (at, year) => {
+  const input = { ...setup(), now: () => new Date(at) };
+  const result = await collectInformationalSnapshot(input);
+  expect(result?.sources.assessor?.retrievedAt).toBe(at);
+  expect(input.parseHtml).toHaveBeenCalledWith("fictional HTML fixture", year);
+  // Commerce source bytes are never offered for 2027.
+  expect(sourceBodyForSnapshot(result!) !== null).toBe(year === 2026);
+});
+test("collection crossing Chicago midnight refuses despite a fresh age", async () => {
+  let calls = 0;
+  const input = { ...setup(), now: () => new Date(calls++ === 0 ? BEFORE_MIDNIGHT : CHICAGO_MIDNIGHT) };
+  expect(await collectInformationalSnapshot(input)).toBeNull();
+  expect(input.parseHtml).toHaveBeenCalledWith("fictional HTML fixture", 2026);
+});
+test.each(["2026-01-01T05:59:59.999Z", "2028-01-01T06:00:00.000Z"])("unsupported Chicago year at %s never fetches", async at => {
+  const input = { ...setup(), now: () => new Date(at) };
+  expect(await collectInformationalSnapshot(input)).toBeNull();
+  expect(input.fetchSource).not.toHaveBeenCalled();
+});
+test("wrong-year parsed rows refuse in 2027", async () => {
+  const base = setup();
+  const parseHtml = () => {
+    const rows = base.parseHtml();
+    return { ...rows, barrington: { townshipName: rows.barrington.townshipName, stages: {
+      assessor: { noticeDate: "2026-08-11", openDate: "2026-08-11", lastFileDate: "2026-09-23" },
+    } } };
+  };
+  expect(await collectInformationalSnapshot({ ...base, parseHtml, now: () => new Date(CHICAGO_MIDNIGHT) })).toBeNull();
+});
+test("direct commerce-capable capture stays 2026-only", async () => {
+  const input = { ...setup(), now: () => new Date(CHICAGO_MIDNIGHT) };
+  expect(await collectOfficialDeadlineCapture(input)).toBeNull();
+  expect(input.fetchSource).not.toHaveBeenCalled();
+  expect(await collectOfficialDeadlineCapture({ ...setup(), now: () => new Date(BEFORE_MIDNIGHT) })).not.toBeNull();
 });
 test.each(['text/html', 'Text/HTML; Charset="UTF-8"'])("accepts unambiguous supported encoding %s", async mime => {
   expect(await collectInformationalSnapshot(setup(Buffer.from("fixture"), 200, URL, mime))).not.toBeNull();

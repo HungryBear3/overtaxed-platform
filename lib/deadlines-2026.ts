@@ -21,7 +21,7 @@ import {
   type TownshipDistrict,
 } from "@/lib/townships";
 import { describeTownshipCalendar } from "@/lib/appeals/township-deadlines";
-import type { PendingReason } from "@/lib/deadlines/official-source-state";
+import { countyCalendarDay, type PendingReason } from "@/lib/deadlines/official-source-state";
 
 export type Deadline2026Status = "open" | "closed" | "upcoming" | "pending";
 
@@ -84,6 +84,15 @@ export function buildTownship2026Views(
   now: Date = new Date(),
   snapshot?: import("@/lib/deadlines/official-source-state").OfficialDeadlineSnapshot,
 ): Township2026View[] {
+  return viewsForYear(now, snapshot, "2026");
+}
+
+export function buildCurrentTownshipViews(now: Date, snapshot?: import("@/lib/deadlines/official-source-state").OfficialDeadlineSnapshot) {
+  const year = countyCalendarDay(now.getTime()).slice(0, 4);
+  return viewsForYear(now, snapshot, year === "2026" || year === "2027" ? year : "unsupported");
+}
+
+function viewsForYear(now: Date, snapshot: import("@/lib/deadlines/official-source-state").OfficialDeadlineSnapshot | undefined, year: string): Township2026View[] {
   const at = now.toISOString();
   return TOWNSHIPS.map((t) => {
     const projection = describeTownshipCalendar(
@@ -99,11 +108,10 @@ export function buildTownship2026Views(
       cycleYear: t.cycleYear,
     };
 
-    // This page is explicitly the 2026 calendar, not a generic yearless view.
-    // A valid official date from another cycle must not be attributed to 2026.
+    // Historical and current views each accept one cycle only.
     if (!projection.available ||
       [projection.openDate, projection.lastFileDate, projection.noticeDate]
-        .some(date => date !== null && !date.startsWith("2026-"))) {
+        .some(date => date !== null && !date.startsWith(`${year}-`))) {
       return {
         ...base,
         official: false,

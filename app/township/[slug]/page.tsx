@@ -1,7 +1,7 @@
 /**
  * /township/[slug] — one township, one evaluated deadline state.
  *
- * The route evaluates `buildTownship2026Views()` once per request, against the
+ * The route evaluates `buildCurrentTownshipViews()` once per request, against the
  * same published informational snapshot `/deadlines` and `/townships` read,
  * and hands the resulting projection to the body, the metadata, the FAQPage
  * JSON-LD and the neighbour cards.
@@ -30,7 +30,7 @@ import TownshipPage, {
 import { SiteHeader, SiteFooter } from "@/components/ot-design/SiteChrome";
 import { TOWNSHIPS_BY_SLUG, type Township } from "@/lib/townships";
 import {
-  buildTownship2026Views,
+  buildCurrentTownshipViews,
   type Township2026View,
 } from "@/lib/deadlines-2026";
 import {
@@ -63,7 +63,7 @@ const evaluate = cache(async (): Promise<Map<string, Township2026View>> => {
   const now = new Date();
   const snapshot =
     (await readInformationalSnapshot(now)) ?? UNAVAILABLE_SERVER_INFORMATIONAL_SNAPSHOT;
-  return new Map(buildTownship2026Views(now, snapshot).map((v) => [v.slug, v]));
+  return new Map(buildCurrentTownshipViews(now, snapshot).map((v) => [v.slug, v]));
 });
 
 /**

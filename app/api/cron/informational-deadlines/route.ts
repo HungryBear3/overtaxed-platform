@@ -5,6 +5,7 @@ import { parseInformationalAssessorHtml } from "@/lib/deadlines/assessor-calenda
 import { informationalSnapshotStore } from "@/lib/deadlines/informational-snapshot-store";
 import { commerceSnapshotStore } from "@/lib/deadlines/commerce-snapshot-store";
 import { informationalRefreshEnabled } from "@/lib/deadlines/informational-flags";
+import { INFORMATIONAL_YEAR, informationalYearAt } from "@/lib/deadlines/informational-snapshot";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -27,13 +28,19 @@ export async function GET(request: Request) {
     if (!attempt || !enabled()) return reply("refused", 503);
     const snapshot = await collectInformationalSnapshot({ fetchSource: fetch, parseHtml: parseInformationalAssessorHtml, now: () => new Date() });
     if (!snapshot || !enabled()) return reply("refused", 503);
+    // The retrieval's Chicago year decides whether commerce is involved. A capture
+    // that crossed the year boundary is refused; the next run collects afresh.
+    const year = informationalYearAt(new Date(snapshot.sources.assessor?.retrievedAt ?? NaN));
+    if (year === null || year !== informationalYearAt(new Date())) return reply("refused", 503);
+    const feedsCommerce = year === INFORMATIONAL_YEAR;
     // Commerce is the stricter authority. Publish it first so a public calendar
     // can never advance while checkout still relies on older evidence. An
     // identical retry is accepted by the commerce store as UNCHANGED, allowing
     // the informational side to reconcile after a partial failure.
-    const commerce = await commerceSnapshotStore();
-    const sourceBody = sourceBodyForSnapshot(snapshot);
-    if (commerceEnabled() && (!commerce || !sourceBody)) return reply("refused", 503);
+    // Only 2026 feeds commerce; 2027 is informational and never opens its store.
+    const commerce = feedsCommerce ? await commerceSnapshotStore() : null;
+    const sourceBody = feedsCommerce ? sourceBodyForSnapshot(snapshot) : null;
+    if (feedsCommerce && commerceEnabled() && (!commerce || !sourceBody)) return reply("refused", 503);
     const commerceResult = commerce && sourceBody
       ? await commerce.publish(snapshot, sourceBody, new Date())
       : null;

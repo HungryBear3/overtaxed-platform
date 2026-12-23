@@ -24,8 +24,8 @@ const oldCommerceFlag = process.env.OT_COMMERCE_DEADLINE_SNAPSHOT_ENABLED;
 const store = { read: jest.fn(), publish: jest.fn(), begin: jest.fn(), complete: jest.fn() };
 const commerce = { read: jest.fn(), publish: jest.fn() };
 const request = (auth = `Bearer ${KEY}`) => new Request("https://example.test/api/cron/informational-deadlines", { headers: { authorization: auth } });
-const fixture = () => ({ schemaVersion: 1 as const, synthetic: false, sources: { bor: null, assessor: {
-  authority: "cook_county_assessor" as const, sourceUrl: URL, finalUrl: URL, httpStatus: 200, retrievedAt: AT.toISOString(), sourceUpdatedAt: null,
+const fixture = (retrievedAt = AT.toISOString()) => ({ schemaVersion: 1 as const, synthetic: false, sources: { bor: null, assessor: {
+  authority: "cook_county_assessor" as const, sourceUrl: URL, finalUrl: URL, httpStatus: 200, retrievedAt, sourceUpdatedAt: null,
   contentSha256: "a".repeat(64), parseStatus: "ok" as const, parserVersion: "ccao-dom/1.0.0",
 } }, townships: Object.fromEntries(TOWNSHIPS.map(t => [t.slug, { townshipName: t.name, stages: { assessor: null } }])) });
 beforeEach(() => {
@@ -111,6 +111,56 @@ test("publishes commerce first and reports a reconcilable partial informational 
   const response = await refresh(request());
   expect(response.status).toBe(503); expect(await response.json()).toEqual({ status: "partial" });
   expect(commerce.publish.mock.invocationCallOrder[0]).toBeLessThan(store.publish.mock.invocationCallOrder[0]);
+});
+
+test("2027 informational refresh succeeds with commerce enabled and never touches commerce", async () => {
+  const at = new Date("2027-01-05T16:00:00Z"); jest.setSystemTime(at);
+  process.env.OT_COMMERCE_DEADLINE_SNAPSHOT_ENABLED = "true";
+  commerceFactory.mockResolvedValue(commerce); sourceBody.mockReturnValue(null);
+  const value = fixture(at.toISOString()); collect.mockResolvedValue(value);
+  const response = await refresh(request());
+  expect(response.status).toBe(200); expect(await response.json()).toEqual({ status: "published" });
+  expect(store.publish).toHaveBeenCalledWith(JSON.stringify(value));
+  expect(store.complete).toHaveBeenCalledWith("synthetic-attempt", JSON.stringify(value));
+  expect(commerceFactory).not.toHaveBeenCalled(); expect(sourceBody).not.toHaveBeenCalled();
+  expect(commerce.read).not.toHaveBeenCalled(); expect(commerce.publish).not.toHaveBeenCalled();
+});
+
+test("2027 informational failures stay refused without commerce effects", async () => {
+  const at = new Date("2027-01-05T16:00:00Z"); jest.setSystemTime(at);
+  process.env.OT_COMMERCE_DEADLINE_SNAPSHOT_ENABLED = "true";
+  commerceFactory.mockResolvedValue(commerce); collect.mockResolvedValue(fixture(at.toISOString()));
+  store.publish.mockResolvedValueOnce("REFUSED");
+  const refused = await refresh(request());
+  expect(refused.status).toBe(503); expect(await refused.json()).toEqual({ status: "refused" });
+  expect(store.complete).not.toHaveBeenCalled();
+  store.complete.mockResolvedValueOnce(false);
+  const incomplete = await refresh(request());
+  expect(incomplete.status).toBe(503); expect(await incomplete.json()).toEqual({ status: "refused" });
+  expect(commerceFactory).not.toHaveBeenCalled(); expect(commerce.publish).not.toHaveBeenCalled();
+});
+
+test("a 2026 capture that crosses Chicago midnight publishes nowhere", async () => {
+  const before = new Date("2027-01-01T05:59:59Z"); jest.setSystemTime(before);
+  process.env.OT_COMMERCE_DEADLINE_SNAPSHOT_ENABLED = "true";
+  commerceFactory.mockResolvedValue(commerce);
+  collect.mockImplementationOnce(async () => {
+    jest.setSystemTime(new Date("2027-01-01T06:00:00Z")); return fixture(before.toISOString());
+  });
+  const response = await refresh(request());
+  expect(response.status).toBe(503); expect(await response.json()).toEqual({ status: "refused" });
+  expect(commerceFactory).not.toHaveBeenCalled(); expect(commerce.publish).not.toHaveBeenCalled();
+  expect(store.publish).not.toHaveBeenCalled(); expect(store.complete).not.toHaveBeenCalled();
+});
+
+test("2026 with commerce enabled still requires both the commerce store and source bytes", async () => {
+  process.env.OT_COMMERCE_DEADLINE_SNAPSHOT_ENABLED = "true";
+  commerceFactory.mockResolvedValueOnce(null);
+  expect((await refresh(request())).status).toBe(503);
+  commerceFactory.mockResolvedValueOnce(commerce); sourceBody.mockReturnValueOnce(null);
+  expect((await refresh(request())).status).toBe(503);
+  expect(commerceFactory).toHaveBeenCalledTimes(2);
+  expect(commerce.publish).not.toHaveBeenCalled(); expect(store.publish).not.toHaveBeenCalled();
 });
 
 test("commerce refusal prevents informational publication, while identical retry can reconcile", async () => {

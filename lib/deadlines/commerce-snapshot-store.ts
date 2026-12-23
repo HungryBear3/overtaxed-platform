@@ -5,10 +5,14 @@ import { Prisma } from "@prisma/client"
 
 import {
   decodeInformationalSnapshot,
+  informationalYearAt,
 } from "./informational-snapshot"
 import type { OfficialDeadlineSnapshot } from "./official-source-state"
 
 export const MAX_COMMERCE_CAPTURE_LENGTH = 800_000
+/** Independent of the shared decoder, which also accepts informational 2027 captures. */
+const COMMERCE_YEAR = 2026
+const inCommerceYear = (at: Date) => informationalYearAt(at) === COMMERCE_YEAR
 const enabled = () => process.env.OT_COMMERCE_DEADLINE_SNAPSHOT_ENABLED === "true"
 
 type Reader = { $queryRaw<T>(sql: Prisma.Sql): Promise<T> }
@@ -40,6 +44,7 @@ function decodeCapture(row: Stored, now: Date): StoredCapture | null {
     const storedBody = Buffer.from(row.source_body)
     const storedAt = new Date(row.retrieved_at)
     if (!source || body.length === 0 || !Number.isFinite(storedAt.getTime())) return null
+    if (!inCommerceYear(now) || !inCommerceYear(new Date(source.retrievedAt))) return null
     if (storedAt.getTime() !== Date.parse(source.retrievedAt)) return null
     if (row.content_sha256 !== source.contentSha256) return null
     if (!storedBody.equals(body)) return null
@@ -54,7 +59,7 @@ function decodeCapture(row: Stored, now: Date): StoredCapture | null {
 export function createCommerceSnapshotStore(client: CommerceSnapshotClient) {
   return {
     async read(now: Date): Promise<OfficialDeadlineSnapshot | null> {
-      if (!enabled()) return null
+      if (!enabled() || !inCommerceYear(now)) return null
       try {
         const rows = await client.$queryRaw<Stored[]>(readSql())
         return rows[0] ? decodeCapture(rows[0], now)?.snapshot ?? null : null
@@ -68,6 +73,7 @@ export function createCommerceSnapshotStore(client: CommerceSnapshotClient) {
       if (!source || createHash("sha256").update(sourceBody).digest("hex") !== source.contentSha256) {
         return "REFUSED" as const
       }
+      if (!inCommerceYear(now) || !inCommerceYear(new Date(source.retrievedAt))) return "REFUSED" as const
       const value = JSON.stringify({ snapshot, sourceBodyBase64: sourceBody.toString("base64") })
       try {
         return await client.$transaction(async tx => {
