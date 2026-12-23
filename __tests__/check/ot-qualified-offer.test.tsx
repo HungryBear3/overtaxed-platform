@@ -1,11 +1,11 @@
 /** @jest-environment jsdom */
 // Offline synthetic UI integration, NOT signed policy, live county or payment proof.
 import React from 'react'
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, cleanup, act } from '@testing-library/react'
 import HomePage from '@/components/ot-design/HomePage'
 import { FreeCheckResult, type Result } from '@/components/check/FreeCheckResult'
 import { canonicalFreeCheckOutcome } from '@/lib/free-check-outcome-contract'
-import { CC_02 } from '@/lib/copy/canonical'
+import { CC_02, CC_11 } from '@/lib/copy/canonical'
 import { NEUTRAL_REPORT_NAME, NEUTRAL_REPORT_LIMITS } from '@/lib/copy/neutral-report'
 
 /** Noon in Chicago, inside the fictional window below and on the retrieval day. */
@@ -108,6 +108,69 @@ describe('OT qualified offer: offline synthetic component integration', () => {
   })
   test('contradictory qualified outcome plus unknown window fails closed on homepage', async () => {
     expectNoOffer(await home(fixture({ appealWindowStatus: { ...open, status: 'unknown', pendingReason: 'unverified', showDates: false, allowCheckout: false, allowDeadlineCta: false } })))
+  })
+  function expectWindowWithheld(container: HTMLElement) {
+    expectNoOffer(container)
+    expect(container.textContent).toContain('Appeal window dates not confirmed for Lake View')
+    expect(container.textContent).not.toMatch(/OPEN NOW|Deadline:|File your appeal now|Request township updates|September 30, 2026/)
+  }
+  test('/check closed window shows the Assessor closed date, separates the Board of Review and promises nothing', () => {
+    // Capability flags are left contradictory on purpose: closed must still deny them.
+    const { container } = render(<FreeCheckResult result={fixture({ appealWindowStatus: { ...open, status: 'closed', openDate: '2026-08-01', closeDate: '2026-09-14', allowReminderSignup: true } })} />)
+    expect(container.textContent).toContain('Lake View Assessor appeal window is closed')
+    expect(container.textContent).toContain('Assessor filing closed September 14, 2026')
+    expect(container.textContent).toContain('Board of Review')
+    expect(container.textContent).toContain(CC_11)
+    expect(container.textContent).not.toMatch(/Opens around|August 1, 2026|to be notified|File your appeal now|Request township updates/)
+    expectNoOffer(container)
+  })
+  const unverifiable: Array<[string, Record<string, unknown>]> = [
+    ['missing source', { sourceUrl: undefined }],
+    ['non-Assessor source', { sourceUrl: 'https://example.com/assessment-calendar-and-deadlines' }],
+    ['missing retrieval', { retrievedAt: null }],
+    ['prior-day retrieval', { retrievedAt: '2026-09-14T18:00:00.000Z' }],
+    ['future retrieval', { retrievedAt: '2026-09-15T17:10:00.000Z' }],
+    ['missing expiry', { freshnessExpiresAt: undefined }],
+    ['past expiry', { freshnessExpiresAt: '2026-09-15T16:59:59.000Z' }],
+    ['overlong expiry', { freshnessExpiresAt: '2026-09-16T17:00:00.000Z' }],
+    ['missing open date', { openDate: null }],
+    ['impossible date', { openDate: '2026-02-31' }],
+    ['reversed dates', { openDate: '2026-09-30', closeDate: '2026-09-01' }],
+    ['status contradicting the dates', { openDate: '2026-08-01', closeDate: '2026-09-14' }],
+  ]
+  test.each(unverifiable)('/check withholds dates, actions and checkout for %s', (_label, patch) => {
+    const { container } = render(<FreeCheckResult result={fixture({ appealWindowStatus: { ...open, allowReminderSignup: true, ...patch } })} />)
+    expectWindowWithheld(container)
+  })
+  test('/check withholds an expired window restored from JSON', () => {
+    const restored = JSON.parse(JSON.stringify(fixture())) as Result
+    jest.setSystemTime(new Date(open.freshnessExpiresAt))
+    const { container } = render(<FreeCheckResult result={restored} />)
+    expectWindowWithheld(container)
+  })
+  test.each([
+    { label: 'serving expiry', now: FIXTURE_NOW, patch: {}, minutes: 15 },
+    { label: 'Chicago midnight', now: new Date('2026-09-16T04:55:00.000Z'), patch: { retrievedAt: '2026-09-16T04:50:00.000Z', freshnessExpiresAt: '2026-09-16T05:10:00.000Z' }, minutes: 5 },
+  ])('/check timer retires a mounted window at $label', ({ now, patch, minutes }) => {
+    jest.useFakeTimers({ now })
+    const { container } = render(<FreeCheckResult result={fixture({ appealWindowStatus: { ...open, ...patch } })} />)
+    act(() => { jest.advanceTimersByTime(minutes * 60_000 - 1) })
+    expect(container.textContent).toContain('Deadline: September 30, 2026')
+    expect(container.querySelector('a[href="/checkout?plan=diy"]')).not.toBeNull()
+    act(() => { jest.advanceTimersByTime(1) })
+    expectWindowWithheld(container)
+  })
+  test.each(['focus', 'pageshow', 'visibilitychange'])('/check retires an expired window on %s and a clock rollback cannot revive it', type => {
+    const result = fixture()
+    const { container, rerender } = render(<FreeCheckResult result={result} />)
+    expect(container.textContent).toContain('OPEN NOW')
+    jest.setSystemTime(new Date(open.freshnessExpiresAt))
+    const target: EventTarget = type === 'visibilitychange' ? document : window
+    act(() => { target.dispatchEvent(new Event(type)) })
+    expectWindowWithheld(container)
+    jest.setSystemTime(FIXTURE_NOW)
+    rerender(<FreeCheckResult result={result} />)
+    expectWindowWithheld(container)
   })
   test('contradictory qualified outcome plus unknown window fails closed on /check', () => {
     const { container } = render(<FreeCheckResult result={fixture({ appealWindowStatus: { ...open, status: 'unknown', pendingReason: 'unverified', showDates: false, allowCheckout: false, allowDeadlineCta: false } })} />)
