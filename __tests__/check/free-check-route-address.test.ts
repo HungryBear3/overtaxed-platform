@@ -47,7 +47,19 @@ jest.mock("@/lib/fulfillment-runtime/free-comparison", () => ({
   readFreeComparison: jest.fn(async () => ({ ok: false, blocker: "TEST_NOT_STUBBED" })),
 }))
 
+// Off by default, so every test outside the calendar block sees no snapshot.
+jest.mock("@/lib/deadlines/informational-flags", () => ({
+  ...jest.requireActual("@/lib/deadlines/informational-flags"),
+  informationalReadEnabled: jest.fn(() => false),
+}))
+
+jest.mock("@/lib/deadlines/informational-snapshot-store", () => ({
+  informationalSnapshotReader: jest.fn(async () => null),
+}))
+
 import { POST } from "@/app/api/free-check/route"
+import { TOWNSHIPS } from "@/lib/townships"
+import { INFORMATIONAL_PARSER_VERSION, INFORMATIONAL_SOURCE_URL } from "@/lib/deadlines/informational-snapshot"
 
 const cookCounty = jest.requireMock("@/lib/cook-county") as {
   getPropertyByPIN: jest.Mock
@@ -980,6 +992,224 @@ describe("the response describes how comparables were chosen, truthfully", () =>
     const body = await (await POST(req({ address: SUBJECT_ADDRESS }))).json()
     expect(body.potentialOverpaymentPerYear).toBeNull()
     expect(body.potentialOverpayment3Year).toBeNull()
+  })
+})
+
+/**
+ * Only the storage reader and its flag are mocked: the snapshot decoder, the
+ * evaluator and the projection are real. The window dates are synthetic.
+ */
+describe("the published calendar is described, never sold against", () => {
+  const flags = jest.requireMock("@/lib/deadlines/informational-flags") as { informationalReadEnabled: jest.Mock }
+  const storage = jest.requireMock("@/lib/deadlines/informational-snapshot-store") as {
+    informationalSnapshotReader: jest.Mock
+  }
+  const read = jest.fn()
+
+  const AT = new Date("2026-09-12T17:00:00.000Z")
+  const AFTER_READ = new Date("2026-09-12T17:01:00.000Z")
+  const RETRIEVED_AT = "2026-09-12T16:00:00.000Z"
+  const OPEN_DATE = "2026-08-20"
+  const LAST_FILE_DATE = "2026-10-01"
+
+  function snapshot(retrievedAt = RETRIEVED_AT, withLakeView = true) {
+    return {
+      schemaVersion: 1,
+      synthetic: false,
+      sources: {
+        bor: null,
+        assessor: {
+          authority: "cook_county_assessor",
+          sourceUrl: INFORMATIONAL_SOURCE_URL,
+          finalUrl: INFORMATIONAL_SOURCE_URL,
+          httpStatus: 200,
+          retrievedAt,
+          sourceUpdatedAt: null,
+          contentSha256: "a".repeat(64),
+          parseStatus: "ok",
+          parserVersion: INFORMATIONAL_PARSER_VERSION,
+        },
+      },
+      townships: Object.fromEntries(
+        TOWNSHIPS.map((t) => [
+          t.slug,
+          {
+            townshipName: t.name,
+            stages: {
+              assessor:
+                withLakeView && t.name === "Lake View"
+                  ? { noticeDate: OPEN_DATE, openDate: OPEN_DATE, lastFileDate: LAST_FILE_DATE }
+                  : null,
+            },
+          },
+        ]),
+      ),
+    }
+  }
+
+  // [ branch, assessed total on the looked-up record ]
+  const branches: Array<[string, number | null]> = [
+    ["no assessed value", null],
+    ["normal", 42500],
+  ]
+
+  async function check(assessedTotalValue: number | null, over: Record<string, unknown> = {}) {
+    cookCounty.getPropertyByPIN.mockResolvedValue({
+      success: true,
+      data: propertyRecord({ assessedTotalValue, ...over }),
+      error: null,
+    })
+    const res = await POST(req({ address: SUBJECT_ADDRESS }))
+    expect(res.status).toBe(200)
+    return res.json()
+  }
+
+  function expectNoCommerce(body: Record<string, any>) {
+    expect(body.outcome.allowCheckout).toBe(false)
+    expect(body.appealWindowStatus).toMatchObject({
+      allowCheckout: false,
+      showCountdown: false,
+      allowDeadlineCta: false,
+      allowReminderSignup: false,
+    })
+  }
+
+  function expectNoDates(body: Record<string, any>) {
+    expect(body.appealWindowStatus).toMatchObject({
+      status: "unknown",
+      openDate: null,
+      closeDate: null,
+      showDates: false,
+      sourceUrl: null,
+      retrievedAt: null,
+      freshnessExpiresAt: null,
+    })
+    expect(body.appealWindowStatus.pendingReason).not.toBeNull()
+    expect(JSON.stringify(body)).not.toContain(OPEN_DATE)
+    expect(JSON.stringify(body)).not.toContain(LAST_FILE_DATE)
+    expectNoCommerce(body)
+  }
+
+  beforeEach(() => {
+    // Only the clock is fake: the bounded wait below runs on a real timer.
+    jest.useFakeTimers({
+      now: AT,
+      doNotFake: [
+        "hrtime",
+        "nextTick",
+        "performance",
+        "queueMicrotask",
+        "setImmediate",
+        "clearImmediate",
+        "setInterval",
+        "clearInterval",
+        "setTimeout",
+        "clearTimeout",
+      ],
+    })
+    flags.informationalReadEnabled.mockReturnValue(true)
+    storage.informationalSnapshotReader.mockResolvedValue({ read })
+    read.mockReset()
+    read.mockResolvedValue(snapshot())
+    cookCounty.searchPropertiesByAddress.mockResolvedValue({
+      success: true,
+      data: [searchRow({ pin: pinAt(1) })],
+      error: null,
+      source: "x",
+    })
+    stubComps([equityComp(2, 364000), equityComp(3, 348000), equityComp(4, 341000)])
+  })
+
+  afterEach(() => {
+    flags.informationalReadEnabled.mockReturnValue(false)
+    storage.informationalSnapshotReader.mockResolvedValue(null)
+    jest.useRealTimers()
+  })
+
+  it.each(branches)("describes the verified open window with its receipt and expiry: %s", async (_name, value) => {
+    read.mockImplementation(async () => {
+      jest.setSystemTime(AFTER_READ)
+      return snapshot()
+    })
+    const body = await check(value)
+
+    expect(body.appealWindowStatus).toMatchObject({
+      township: "Lake View",
+      status: "open",
+      openDate: OPEN_DATE,
+      closeDate: LAST_FILE_DATE,
+      showDates: true,
+      pendingReason: null,
+      sourceUrl: INFORMATIONAL_SOURCE_URL,
+      retrievedAt: RETRIEVED_AT,
+      // Counted from the clock after the read, not before it.
+      freshnessExpiresAt: new Date(AFTER_READ.getTime() + 900_000).toISOString(),
+    })
+    expectNoCommerce(body)
+    if (value === null) {
+      expect(body.noAssessedValue).toBe(true)
+      expect(comparison.readFreeComparison).not.toHaveBeenCalled()
+    } else {
+      expect(body.compCount).toBe(3)
+      expect(body.comps.map((c: { assessedValue: number }) => c.assessedValue)).toEqual([36400, 34800, 34100])
+      expect(body.subject.assessedTotalValue).toBe(MAILED_TOTAL)
+    }
+  })
+
+  it.each(branches)("names no date from a source older than its TTL: %s", async (_name, value) => {
+    read.mockResolvedValue(snapshot("2026-09-11T16:00:00.000Z"))
+    expectNoDates(await check(value))
+  })
+
+  it.each(branches)("names no date for an open window from a prior-day source: %s", async (_name, value) => {
+    read.mockResolvedValue(snapshot("2026-09-11T20:00:00.000Z"))
+    const body = await check(value)
+    expectNoDates(body)
+    expect(body.appealWindowStatus.pendingReason).toBe("source_stale")
+  })
+
+  it.each(branches)("evaluates against the clock after the read: %s", async (_name, value) => {
+    // Still inside the TTL when the read returns, but on the next county day.
+    read.mockImplementation(async () => {
+      jest.setSystemTime(new Date("2026-09-13T15:00:00.000Z"))
+      return snapshot()
+    })
+    const body = await check(value)
+    expectNoDates(body)
+    expect(body.appealWindowStatus.pendingReason).toBe("source_stale")
+  })
+
+  it.each(branches)("names no date when no snapshot is stored: %s", async (_name, value) => {
+    read.mockResolvedValue(null)
+    expectNoDates(await check(value))
+  })
+
+  it.each(branches)("names no date when the township has no published window: %s", async (_name, value) => {
+    read.mockResolvedValue(snapshot(RETRIEVED_AT, false))
+    const body = await check(value)
+    expectNoDates(body)
+    expect(body.appealWindowStatus.pendingReason).toBe("stage_missing")
+  })
+
+  it.each(branches)("still answers when storage fails: %s", async (_name, value) => {
+    read.mockRejectedValue(new Error("synthetic storage failure"))
+    const body = await check(value)
+    expectNoDates(body)
+    expect(body.compCount).toBe(value === null ? 0 : 3)
+  })
+
+  it.each(branches)("still answers when storage never does: %s", async (_name, value) => {
+    read.mockImplementation(() => new Promise(() => {}))
+    const body = await check(value)
+    expectNoDates(body)
+    expect(body.compCount).toBe(value === null ? 0 : 3)
+  })
+
+  it.each(branches)("gives a record outside Cook County no Cook County dates: %s", async (_name, value) => {
+    const body = await check(value, { county: "DuPage" })
+    expectNoDates(body)
+    expect(body.outcome.code).toBe("unsupported_property")
+    expect(read).not.toHaveBeenCalled()
   })
 })
 

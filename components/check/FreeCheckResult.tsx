@@ -4,10 +4,17 @@ import { KeepCheck } from './KeepCheck'
 import { RecordsFirstSection } from './RecordsFirstSection'
 import { provenComparableShortfall, recordsFirstView, type RecordsFirstInput } from "@/lib/free-check-records-first"
 import { isPreviewFreeCheckResponse } from "@/lib/analytics/free-check-funnel"
-import { useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import Link from "next/link"
 
-import { CC_02, CC_05, CC_12 } from "@/lib/copy/canonical"
+import { CC_02, CC_05, CC_11, CC_12, cc08 } from "@/lib/copy/canonical"
+import {
+  DEFAULT_SOURCE_TTL_MS,
+  SAME_DAY_REQUIRED_WITHIN_DAYS,
+  SERVING_AGE_CEILING_MS,
+  countyCalendarDay,
+  daysRemainingAtRenderTime,
+} from "@/lib/deadlines/official-source-state"
 import { NEUTRAL_REPORT_NAME, NEUTRAL_REPORT_PRICE, NEUTRAL_REPORT_LIMITS } from "@/lib/copy/neutral-report"
 import {
   FREE_COMPARISON_NO_CONCLUSION_TEXT,
@@ -45,6 +52,9 @@ export type AppealWindowStatus = {
   filingUrl: string
   note: string | null
   pendingReason?: string | null
+  sourceUrl?: string | null
+  retrievedAt?: string | null
+  freshnessExpiresAt?: string | null
   allowCheckout?: boolean
   showDates?: boolean
   showCountdown?: boolean
@@ -146,6 +156,69 @@ interface Props {
   result: Result
 }
 
+const ASSESSOR_HOSTS = new Set(["cookcountyassessoril.gov", "www.cookcountyassessoril.gov"])
+const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/
+/** Tolerates a slightly wrong visitor clock, not a fabricated timestamp. */
+const CLOCK_SKEW_MS = 5 * 60_000
+
+/** Round-trips the day so Feb 31 is refused rather than rolled forward. */
+function isCalendarDay(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
+  const ms = Date.parse(`${value}T00:00:00Z`)
+  return !Number.isNaN(ms) && new Date(ms).toISOString().slice(0, 10) === value
+}
+
+function parseZonedInstant(value: unknown): number | null {
+  if (typeof value !== "string" || !ISO_INSTANT.test(value) || !isCalendarDay(value.slice(0, 10))) return null
+  const ms = Date.parse(value)
+  return Number.isNaN(ms) ? null : ms
+}
+
+function isAssessorUrl(value: unknown): boolean {
+  if (typeof value !== "string") return false
+  try {
+    const url = new URL(value)
+    return url.protocol === "https:" && !url.username && !url.password && !url.port && ASSESSOR_HOSTS.has(url.hostname)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The instant every window claim must go, or null if none may be made now.
+ *
+ * Payloads may be restored from `sessionStorage`, so source, retrieval, expiry,
+ * date pair and status are all checked again against today's Chicago date.
+ */
+function windowFreshUntil(aw: AppealWindowStatus | null): number | null {
+  if (aw?.showDates !== true || aw.pendingReason !== null || !isAssessorUrl(aw.sourceUrl)) return null
+  const { openDate, closeDate } = aw
+  if (!isCalendarDay(openDate) || !isCalendarDay(closeDate) || openDate > closeDate) return null
+
+  const now = Date.now()
+  const retrieved = parseZonedInstant(aw.retrievedAt)
+  const expires = parseZonedInstant(aw.freshnessExpiresAt)
+  if (retrieved === null || expires === null) return null
+  if (retrieved > now + CLOCK_SKEW_MS || now - retrieved >= DEFAULT_SOURCE_TTL_MS) return null
+  // An expiry further out than one serving period was never granted.
+  if (expires <= now || expires < retrieved || expires > now + SERVING_AGE_CEILING_MS + CLOCK_SKEW_MS) return null
+
+  const today = countyCalendarDay(now)
+  if (aw.status !== (today < openDate ? "upcoming" : today > closeDate ? "closed" : "open")) return null
+
+  // The canonical same-day rule: open or near windows need a retrieval from today.
+  const nowIso = new Date(now).toISOString()
+  const near = [openDate, closeDate].some((date) => {
+    const days = daysRemainingAtRenderTime(date, nowIso)
+    return days !== null && days <= SAME_DAY_REQUIRED_WITHIN_DAYS
+  })
+  if ((aw.status === "open" || near) && countyCalendarDay(retrieved) !== today) return null
+
+  const until = Math.min(expires, now + SERVING_AGE_CEILING_MS, retrieved + DEFAULT_SOURCE_TTL_MS)
+  // Within one serving period, a crossed Chicago midnight is the latest top of the hour.
+  return countyCalendarDay(until) === today ? until : Math.floor(until / 3_600_000) * 3_600_000
+}
+
 function formatCurrency(n: number): string {
   return new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 }).format(n)
 }
@@ -164,6 +237,32 @@ export function FreeCheckResult({ result }: Props) {
   const [saveError, setSaveError] = useState("")
   const [showComps, setShowComps] = useState(false)
   const [copyStatus, setCopyStatus] = useState<"idle" | "copied">("idle")
+
+  // No date, action or offer survives the window's freshness. Retirement is
+  // stored, so a clock rollback cannot revive it; only a new result can.
+  const aw = result.appealWindowStatus
+  const [retiredWindow, setRetiredWindow] = useState<AppealWindowStatus | null>(null)
+  const freshUntil = useMemo(() => windowFreshUntil(aw), [aw])
+  const windowVerified = aw != null && freshUntil !== null && retiredWindow !== aw
+  useEffect(() => {
+    if (!aw || freshUntil === null) return
+    const retire = () => setRetiredWindow(aw)
+    const recheck = () => {
+      const left = freshUntil - Date.now()
+      // More time left than was ever granted means the clock moved backwards.
+      if (left <= 0 || left > SERVING_AGE_CEILING_MS + CLOCK_SKEW_MS) retire()
+    }
+    const timer = setTimeout(retire, Math.max(0, freshUntil - Date.now()))
+    window.addEventListener("focus", recheck)
+    window.addEventListener("pageshow", recheck)
+    document.addEventListener("visibilitychange", recheck)
+    return () => {
+      clearTimeout(timer)
+      window.removeEventListener("focus", recheck)
+      window.removeEventListener("pageshow", recheck)
+      document.removeEventListener("visibilitychange", recheck)
+    }
+  }, [aw, freshUntil])
 
   // The response may still carry `disclosure`, but only so drift is
   // *detectable* — CC-02 is rendered from the canonical module below either
@@ -198,10 +297,9 @@ export function FreeCheckResult({ result }: Props) {
     isPreviewFreeCheckResponse((result as { result?: unknown }).result)
   const canOffer = !preview
     && outcome?.allowCheckout === true
-    && result.appealWindowStatus?.status === "open"
-    && result.appealWindowStatus?.pendingReason === null
-    && result.appealWindowStatus?.showDates === true
-    && result.appealWindowStatus?.allowCheckout === true
+    && windowVerified
+    && aw?.status === "open"
+    && aw?.allowCheckout === true
 
   // Read through the guard, because this component is also fed from
   // `sessionStorage`. A carried value that fails it is a comparison we cannot
@@ -288,13 +386,11 @@ export function FreeCheckResult({ result }: Props) {
     }
   }
 
-  const aw = result.appealWindowStatus
   // Capability flags come from the canonical render-time projection. Missing
   // flags (including an older sessionStorage payload) are denied rather than
   // inferred from a status string or from dates carried in the payload.
-  const windowVerified = aw?.pendingReason === null && aw?.showDates === true
-  const mayFile = windowVerified && aw?.allowDeadlineCta === true
-  const mayTakeReminder = windowVerified && aw?.allowReminderSignup === true
+  const mayFile = windowVerified && aw?.status === "open" && aw?.allowDeadlineCta === true
+  const mayTakeReminder = windowVerified && aw?.status !== "closed" && aw?.allowReminderSignup === true
 
   return (
     <div className="space-y-6">
@@ -302,9 +398,9 @@ export function FreeCheckResult({ result }: Props) {
       {/* ── Appeal Window Banner ────────────────────────────────────────── */}
       {aw && (
         <div className={`rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 ${
-          aw.status === "open"
+          windowVerified && aw.status === "open"
             ? "bg-green-50 border border-green-200"
-            : aw.status === "closed"
+            : windowVerified && aw.status === "closed"
             ? "bg-gray-50 border border-gray-200"
             : "bg-blue-50 border border-blue-200"
         }`}>
@@ -312,7 +408,7 @@ export function FreeCheckResult({ result }: Props) {
             <>
               <div>
                 <span className="inline-block bg-green-600 text-white text-xs font-bold px-2 py-0.5 rounded mr-2">OPEN NOW</span>
-                <span className="text-sm font-semibold text-green-900">{aw.township} appeal window is open</span>
+                <span className="text-sm font-semibold text-green-900">{aw.township} Assessor appeal window is open</span>
                 {aw.showDates && aw.closeDate && (
                   <span className="text-sm text-green-800 ml-1">· Deadline: {formatDate(aw.closeDate)}</span>
                 )}
@@ -327,16 +423,16 @@ export function FreeCheckResult({ result }: Props) {
           )}
           {windowVerified && aw.status === "closed" && (
             <div>
-              <span className="text-sm font-semibold text-gray-700">{aw.township} appeal window is currently closed</span>
-              {aw.showDates && aw.openDate && (
-                <span className="text-sm text-gray-600 ml-1">· Opens around {formatDate(aw.openDate)}</span>
+              <span className="text-sm font-semibold text-gray-700">{aw.township} Assessor appeal window is closed</span>
+              {aw.closeDate && (
+                <span className="text-sm text-gray-600 ml-1">· Assessor filing closed {formatDate(aw.closeDate)}</span>
               )}
-              <p className="text-xs text-gray-500 mt-0.5">Sign up below to be notified when your window opens.</p>
+              <p className="text-xs text-gray-500 mt-0.5">This date covers the Assessor stage only. The Cook County Board of Review has a separate appeal period that this check has not verified. {CC_11}</p>
             </div>
           )}
           {windowVerified && aw.status === "upcoming" && (
             <div>
-              <span className="text-sm font-semibold text-blue-900">{aw.township} filing window is not yet open</span>
+              <span className="text-sm font-semibold text-blue-900">{aw.township} Assessor filing window is not yet open</span>
               {aw.showDates && aw.openDate && (
                 <span className="text-sm text-blue-800 ml-1">· Opens {formatDate(aw.openDate)}</span>
               )}
@@ -348,6 +444,16 @@ export function FreeCheckResult({ result }: Props) {
               <p className="text-sm text-blue-800">Cook County opens townships on a rolling schedule and we have not verified dates for this result. The Cook County Assessor publishes the official calendar.</p>
             </div>
           )}
+        </div>
+      )}
+
+      {windowVerified && aw?.sourceUrl && aw.retrievedAt && (
+        <div className="text-sm text-gray-700" role="note">
+          {cc08({ source: "Cook County Assessor", timestamp: new Date(aw.retrievedAt).toLocaleString("en-US", {
+            timeZone: "America/Chicago", dateStyle: "medium", timeStyle: "long",
+          }) })}{" "}
+          <a className="underline" href={aw.sourceUrl} target="_blank" rel="noopener noreferrer">View the official source</a>
+          <time className="sr-only" dateTime={aw.retrievedAt}>{aw.retrievedAt}</time>
         </div>
       )}
 

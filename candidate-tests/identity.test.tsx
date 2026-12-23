@@ -9,7 +9,17 @@ import { analytics } from '@/lib/analytics/events'
 import { CC_02, CC_03, CC_05 } from '@/lib/copy/canonical'
 import { NEUTRAL_REPORT_NAME, NEUTRAL_REPORT_PRICE } from '@/lib/copy/neutral-report'
 import { freeComparisonBrief } from '@/lib/free-check-comparison-contract'
-import { METRIC, OPEN_WINDOW, OTHER_PIN, SUBJECT_PIN, numericResult, supportiveResult, withSubject } from './fixtures'
+import { METRIC, OPEN_WINDOW as UNSOURCED_WINDOW, OTHER_PIN, SUBJECT_PIN, numericResult, supportiveResult, withSubject } from './fixtures'
+
+/** Noon in Chicago, inside the synthetic window. */
+const FIXTURE_NOW = '2026-12-22T18:00:00.000Z'
+/** The shared synthetic window plus the provenance and freshness the homepage requires. */
+const OPEN_WINDOW = {
+  ...UNSOURCED_WINDOW,
+  sourceUrl: 'https://www.cookcountyassessoril.gov/assessment-calendar-and-deadlines',
+  retrievedAt: '2026-12-22T17:55:00.000Z',
+  freshnessExpiresAt: '2026-12-22T18:15:00.000Z',
+}
 
 const brief = freeComparisonBrief(METRIC as any)
 const OFFER_TEXT = `${NEUTRAL_REPORT_NAME} ${NEUTRAL_REPORT_PRICE}`
@@ -17,6 +27,26 @@ const SELECTED_PIN = '16-01-216-001-1001'
 let completed: jest.SpyInstance
 
 beforeEach(() => {
+  // Only Date is frozen. Real timers keep flush, FileReader and React scheduling as they were.
+  jest.useFakeTimers({
+    now: new Date(FIXTURE_NOW),
+    doNotFake: [
+      'hrtime',
+      'nextTick',
+      'performance',
+      'queueMicrotask',
+      'requestAnimationFrame',
+      'cancelAnimationFrame',
+      'requestIdleCallback',
+      'cancelIdleCallback',
+      'setImmediate',
+      'clearImmediate',
+      'setInterval',
+      'clearInterval',
+      'setTimeout',
+      'clearTimeout',
+    ],
+  })
   completed = jest.spyOn(analytics as any, 'freeCheckCompleted').mockImplementation(() => undefined)
   jest.spyOn(analytics as any, 'freeCheckStarted').mockImplementation(() => undefined)
   ;(window as any).scrollTo = jest.fn()
@@ -26,6 +56,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   cleanup()
+  jest.useRealTimers()
   jest.restoreAllMocks()
   delete (globalThis as any).fetch
 })
@@ -290,6 +321,18 @@ describe.each(SURFACES)('homepage %s surface', (_surface, submit) => {
     expect(text(offer(panel))).toBe(OFFER_TEXT)
     expect(completed).toHaveBeenCalledTimes(1)
     expect(completed.mock.calls[0][0].outcome).toEqual(supportiveResult(OPEN_WINDOW).outcome)
+  })
+  test.each<[string, unknown]>([
+    ['has no source or freshness', UNSOURCED_WINDOW],
+    ['has expired', { ...OPEN_WINDOW, freshnessExpiresAt: FIXTURE_NOW }],
+    ['was retrieved on the previous Chicago day', { ...OPEN_WINDOW, retrievedAt: '2026-12-21T18:00:00.000Z' }],
+  ])('negative control: trusted supportive/open result has no offer when its window %s', async (_l, window) => {
+    const { hero } = await submit(supportiveResult(window))
+    const panel = hero.querySelector('.ot-check-result') as HTMLElement
+    expect(panel).not.toBeNull()
+    expect(text(panel.querySelector('.ot-result-savings-label'))).toBe(CC_03)
+    expect(panel.querySelector('[data-testid="township-deadline-provenance"]')).toBeNull()
+    expect(offer(panel)).toBeNull()
   })
   test.each(PREVIEW_SUPPORTIVE)('supportive/open/allowCheckout %s is a labelled sample with no offer', async (_l, make) => {
     const { hero } = await submit(make())

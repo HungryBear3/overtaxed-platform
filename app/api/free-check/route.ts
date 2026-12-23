@@ -38,6 +38,12 @@ import {
   type FreeCheckEvidence,
   type FreeCheckOutcome,
 } from "@/lib/free-check-appeal-window"
+import type { FreeCheckAppealWindowStatus } from "@/lib/free-check-appeal-window"
+import {
+  readInformationalSnapshot,
+  UNAVAILABLE_SERVER_INFORMATIONAL_SNAPSHOT,
+} from "@/lib/deadlines/read-informational-snapshot"
+import type { OfficialDeadlineSnapshot } from "@/lib/deadlines/official-source-state"
 import { CC_02, CC_05, CC_07 } from "@/lib/copy/canonical"
 import {
   FREE_COMPARISON_SELECTION_LABEL,
@@ -64,6 +70,13 @@ export const maxDuration = 45
  * so a slow read refuses instead of being killed mid-answer.
  */
 const COMPARISON_BUDGET_MS = 40_000
+
+/**
+ * The longest a check waits for the published calendar. It is spent out of what
+ * the comparison budget leaves, so it stays small: a slow calendar read costs
+ * the reader the dates, never the answer.
+ */
+const CALENDAR_READ_WAIT_MS = 1_500
 
 /**
  * Static sample returned to clients in preview/dev/test. Shaped to match
@@ -164,11 +177,10 @@ const PREVIEW_FREE_CHECK_SAMPLE = {
   sourceCaveat: CC_07,
   // The sample tracks what production can actually produce. It used to assert an
   // open Cicero window with concrete June/July 2026 dates — dates taken from the
-  // design seed, never retrieved from anyone — while the canonical state refuses
-  // the committed snapshot outright, so no township resolves to `open` today. A
-  // preview fixture that is easier to sell than production is not a preview of
-  // production, and this one was the sole surviving place those seed dates were
-  // still rendered as a filing window.
+  // design seed, never retrieved from anyone — and never
+  // backed by a source receipt. The live branches can describe a published window
+  // from the informational snapshot; this sample performs no retrieval, so it
+  // stays `unknown` and names no date.
   appealWindowStatus: {
     township: "Cicero",
     status: "unknown" as const,
@@ -216,6 +228,50 @@ const ADDRESS_CANDIDATE_FETCH_LIMIT = 25
 
 /** The most candidates offered back for selection. Reported, never silent. */
 const ADDRESS_CANDIDATE_OFFER_LIMIT = 8
+
+/**
+ * Checked rather than assumed. The lookup is a Cook County dataset, but an
+ * address search can return a record whose county field says otherwise.
+ */
+function isCookCountyRecord(propertyData: PropertyData): boolean {
+  return (propertyData.county ?? "").trim().toLowerCase().startsWith("cook")
+}
+
+/** The published calendar, or the explicit unavailable snapshot. Never throws. */
+async function readCalendarWithinBound(): Promise<OfficialDeadlineSnapshot> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const snapshot = await Promise.race([
+      readInformationalSnapshot(new Date()),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), CALENDAR_READ_WAIT_MS)
+      }),
+    ])
+    return snapshot ?? UNAVAILABLE_SERVER_INFORMATIONAL_SNAPSHOT
+  } catch {
+    return UNAVAILABLE_SERVER_INFORMATIONAL_SNAPSHOT
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * What the county published for this record's township.
+ *
+ * Descriptive only: the township is looked up by name, so the projection cannot
+ * authorize a checkout, countdown, reminder or filing CTA. A record outside Cook
+ * County gets no Cook County dates. The clock is read after the snapshot, so the
+ * wait itself cannot carry a stale window through.
+ */
+async function describePublishedWindow(
+  propertyData: PropertyData,
+  township: string | null,
+): Promise<FreeCheckAppealWindowStatus> {
+  const snapshot = isCookCountyRecord(propertyData)
+    ? await readCalendarWithinBound()
+    : UNAVAILABLE_SERVER_INFORMATIONAL_SNAPSHOT
+  return getFreeCheckAppealWindowStatus(township, new Date(), snapshot)
+}
 
 function candidateFromRow(row: unknown): AddressCandidateRecord | null {
   const r = (row ?? {}) as Record<string, unknown>
@@ -544,7 +600,7 @@ export async function POST(req: NextRequest) {
     // This is CC-05, not a softer variant of it: the check ran and established
     // nothing, and `noAssessedValue` alone left that to the caller to interpret.
     if (subjectAV <= 0) {
-      const noValueWindow = getFreeCheckAppealWindowStatus(propertyData.township)
+      const noValueWindow = await describePublishedWindow(propertyData, propertyData.township)
       const noValueOutcome = evaluateFreeCheckOutcome({
         window: noValueWindow,
         evidence: evidenceFor(propertyData, {
@@ -664,7 +720,7 @@ export async function POST(req: NextRequest) {
     // parcel, so both levels are absent and the outcome resolves on the record
     // comparison alone.
     const township = comparison?.subject.township ?? propertyData.township
-    const appealWindowStatus = getFreeCheckAppealWindowStatus(township)
+    const appealWindowStatus = await describePublishedWindow(propertyData, township)
     const outcome: FreeCheckOutcome = evaluateFreeCheckOutcome({
       window: appealWindowStatus,
       evidence: evidenceFor(propertyData, {
@@ -778,10 +834,8 @@ function evidenceFor(
   return {
     propertyClass: propertyData.buildingClass,
     pinCount: 1,
-    // Checked rather than assumed. The lookup is a Cook County dataset, but an
-    // address search can return a record whose county field says otherwise, and
-    // the packet is defined for Cook County only.
-    inCookCounty: (propertyData.county ?? "").trim().toLowerCase().startsWith("cook"),
+    // The packet is defined for Cook County only.
+    inCookCounty: isCookCountyRecord(propertyData),
     ...measured,
   }
 }

@@ -5,6 +5,7 @@ import {
 } from "@/lib/appeals/township-deadlines";
 import type {
   DeadlineProjection,
+  OfficialDeadlineSnapshot,
   PendingReason,
 } from "@/lib/deadlines/official-source-state";
 import type { TownshipIdentity } from "@/lib/deadlines/township-resolution";
@@ -40,6 +41,15 @@ export type FreeCheckAppealWindowStatus = {
   note: string | null;
   /** Why the state is `unknown`, or null when it verified. */
   pendingReason: PendingReason | null;
+  /**
+   * Provenance of the dates above, copied from the canonical projection. Null
+   * whenever the projection is unavailable; never defaulted or minted.
+   */
+  sourceUrl?: string | null;
+  /** The instant the source was actually retrieved. */
+  retrievedAt?: string | null;
+  /** When this view stops being servable. Copied, never extended; null when unavailable. */
+  freshnessExpiresAt?: string | null;
   /** Never true for a township established by name or slug alone. */
   allowCheckout: boolean;
   /** Render capabilities copied from the canonical projection. */
@@ -64,6 +74,9 @@ function fromProjection(
       filingUrl,
       note: `${projection.notice} Check ${ASSESSOR_CALENDAR_URL} for your township's exact appeal dates.`,
       pendingReason: projection.reason,
+      freshnessExpiresAt: null,
+      sourceUrl: null,
+      retrievedAt: null,
       allowCheckout: false,
       showDates: false,
       showCountdown: false,
@@ -80,6 +93,9 @@ function fromProjection(
     filingUrl,
     note: `Verified against the Cook County Assessor calendar, retrieved ${projection.retrievedAt}. Schedules can change — always confirm before filing.`,
     pendingReason: null,
+    sourceUrl: projection.officialSourceUrl,
+    retrievedAt: projection.retrievedAt,
+    freshnessExpiresAt: projection.freshnessExpiresAt,
     allowCheckout: projection.allowCheckout,
     showDates: projection.showDates,
     showCountdown: projection.showCountdown,
@@ -94,10 +110,14 @@ function fromProjection(
  * Informational tier: a name is not proof of where the reader's property sits,
  * so the result can describe dates but never authorizes checkout. Callers
  * holding an official property record should use [[appealWindowForIdentity]].
+ *
+ * `snapshot` is the calendar to describe. Omitted, it is the committed synthetic
+ * one, which never yields a date. Passing one does not raise the tier.
  */
 export function getFreeCheckAppealWindowStatus(
   township: string | null,
   now: Date = new Date(),
+  snapshot?: OfficialDeadlineSnapshot,
 ): FreeCheckAppealWindowStatus {
   if (!township?.trim()) {
     return {
@@ -108,6 +128,9 @@ export function getFreeCheckAppealWindowStatus(
       filingUrl,
       note: null,
       pendingReason: "township_unresolved",
+      freshnessExpiresAt: null,
+      sourceUrl: null,
+      retrievedAt: null,
       allowCheckout: false,
       showDates: false,
       showCountdown: false,
@@ -117,7 +140,7 @@ export function getFreeCheckAppealWindowStatus(
   }
   return fromProjection(
     township,
-    describeTownshipCalendar(township, now.toISOString()),
+    describeTownshipCalendar(township, now.toISOString(), "assessor", snapshot),
   );
 }
 

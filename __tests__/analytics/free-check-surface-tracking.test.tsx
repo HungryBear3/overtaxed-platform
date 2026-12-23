@@ -47,6 +47,12 @@ function supportiveResponse() {
       status: "open",
       openDate: "2026-09-01",
       closeDate: "2026-10-01",
+      // Fictional receipt for the open-window analytics control, not county evidence.
+      pendingReason: null,
+      showDates: true,
+      sourceUrl: "https://www.cookcountyassessoril.gov/assessment-calendar-and-deadlines",
+      retrievedAt: "2026-09-15T16:55:00.000Z",
+      freshnessExpiresAt: "2026-09-15T17:15:00.000Z",
       filingUrl: "https://example.gov",
       note: null,
     },
@@ -68,6 +74,12 @@ describe("free-check funnel across both surfaces", () => {
   let gtag: jest.Mock
 
   beforeEach(() => {
+    jest.useFakeTimers({
+      now: new Date("2026-09-15T17:00:00.000Z"),
+      doNotFake: ["hrtime", "nextTick", "performance", "queueMicrotask", "requestAnimationFrame",
+        "cancelAnimationFrame", "requestIdleCallback", "cancelIdleCallback", "setImmediate",
+        "clearImmediate", "setInterval", "clearInterval", "setTimeout", "clearTimeout"],
+    })
     jest.clearAllMocks()
     window.sessionStorage.clear()
     window.localStorage.clear()
@@ -77,6 +89,7 @@ describe("free-check funnel across both surfaces", () => {
   })
 
   afterEach(() => {
+    jest.useRealTimers()
     delete (window as { gtag?: unknown }).gtag
   })
 
@@ -297,6 +310,16 @@ describe("free-check funnel across both surfaces", () => {
       fireEvent.change(input, { target: { value: "100 W Randolph St" } })
       fireEvent.click(within(card).getByRole("button", { name: /check my assessment/i }))
     }
+
+    it("does not report an expired hero window as open", async () => {
+      const stale = supportiveResponse()
+      stale.appealWindowStatus.freshnessExpiresAt = new Date().toISOString()
+      stubRoute(stale)
+      render(<HomePage />)
+      submitHeroAddress()
+      await waitFor(() => expect(countOf("free_check_completed")).toBe(1))
+      expect(paramsOf("free_check_qualified")).toMatchObject({ window_status: "unknown" })
+    })
 
     it("counts one start and one completion for one hero check", async () => {
       stubRoute(supportiveResponse())
