@@ -1,16 +1,16 @@
 "use client";
 import { useEffect, useState } from "react";
-import { buildTownship2026Views, count2026Views, official2026Provenance } from "@/lib/deadlines-2026";
+import { buildCurrentTownshipViews, count2026Views, official2026Provenance } from "@/lib/deadlines-2026";
 import type { OfficialDeadlineSnapshot } from "@/lib/deadlines/official-source-state";
 
 // Deterministic SSR/hydration state: never serve import-time deadline claims.
-const unavailable = buildTownship2026Views(new Date(0), {
+const unavailable = buildCurrentTownshipViews(new Date(0), {
   schemaVersion: 1, synthetic: true, sources: { assessor: null, bor: null }, townships: {},
 });
 const sourceReasons = new Set(["source_unavailable", "synthetic_source", "source_stale", "source_from_future", "parse_failed"]);
-export function summarizeCalendar(VIEWS: ReturnType<typeof buildTownship2026Views>) {
+export function summarizeCalendar(VIEWS: ReturnType<typeof buildCurrentTownshipViews>) {
   const COUNTS = count2026Views(VIEWS);
-  return { VIEWS, COUNTS, PROVENANCE: official2026Provenance(VIEWS),
+  return { VIEWS, COUNTS, YEAR: VIEWS.find(v => v.official)?.lastFileDate?.slice(0, 4) ?? "", PROVENANCE: official2026Provenance(VIEWS),
     NOTHING_VERIFIED: COUNTS.official === 0,
     ALL_PENDING_AT_SOURCE: COUNTS.pending > 0 && VIEWS.every(v => v.official || (v.pendingReason !== undefined && sourceReasons.has(v.pendingReason))),
   };
@@ -25,12 +25,12 @@ export function useInformationalCalendar(snapshot?: OfficialDeadlineSnapshot, ev
   const [evaluated, setEvaluated] = useState<{ snapshot?: OfficialDeadlineSnapshot; calendar: typeof unavailableCalendar } | null>(() => {
     const at = evaluatedAt === undefined ? NaN : Date.parse(evaluatedAt);
     return snapshot && Number.isFinite(at)
-      ? { snapshot, calendar: summarizeCalendar(buildTownship2026Views(new Date(at), snapshot)) }
+      ? { snapshot, calendar: summarizeCalendar(buildCurrentTownshipViews(new Date(at), snapshot)) }
       : null;
   });
   useEffect(() => {
     const update = () => setEvaluated({ snapshot, calendar: document.visibilityState === "hidden"
-      ? unavailableCalendar : summarizeCalendar(buildTownship2026Views(new Date(), snapshot)) });
+      ? unavailableCalendar : summarizeCalendar(buildCurrentTownshipViews(new Date(), snapshot)) });
     update();
     // Frozen/background timers may pause; focus and visibility always reevaluate.
     const timer = window.setInterval(update, 1000);

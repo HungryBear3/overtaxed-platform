@@ -1,6 +1,6 @@
 /** @jest-environment node */
 import { TOWNSHIPS } from "@/lib/townships";
-import { decodeInformationalSnapshot, INFORMATIONAL_SOURCE_URL as URL } from "@/lib/deadlines/informational-snapshot";
+import { decodeInformationalSnapshot, informationalYearAt, INFORMATIONAL_SOURCE_URL as URL } from "@/lib/deadlines/informational-snapshot";
 import { buildTownship2026Views, count2026Views } from "@/lib/deadlines-2026";
 const AT = new Date("2026-09-12T07:00:00Z");
 function fixture() {
@@ -55,6 +55,47 @@ test.each(["not-json", "x".repeat(100001), JSON.stringify({ ...fixture(), synthe
   expect(decodeInformationalSnapshot(raw, AT)).toBeNull();
 });
 
+const BEFORE_MIDNIGHT = "2027-01-01T05:59:59.999Z";
+const CHICAGO_MIDNIGHT = "2027-01-01T06:00:00.000Z";
+function rawFor(retrievedAt: string, rowYear: number) {
+  const value = fixture();
+  value.sources.assessor.retrievedAt = retrievedAt;
+  Object.assign(value.townships.barrington.stages.assessor!, {
+    noticeDate: `${rowYear}-08-11`, openDate: `${rowYear}-08-11`, lastFileDate: `${rowYear}-09-23`,
+  });
+  return JSON.stringify(value);
+}
+test("year is the Chicago calendar year and only 2026 or 2027", () => {
+  expect(informationalYearAt(new Date("2026-01-01T05:59:59.999Z"))).toBeNull();
+  expect(informationalYearAt(new Date("2026-01-01T06:00:00.000Z"))).toBe(2026);
+  expect(informationalYearAt(new Date(BEFORE_MIDNIGHT))).toBe(2026);
+  expect(informationalYearAt(new Date(CHICAGO_MIDNIGHT))).toBe(2027);
+  expect(informationalYearAt(new Date("2028-01-01T05:59:59.999Z"))).toBe(2027);
+  expect(informationalYearAt(new Date("2028-01-01T06:00:00.000Z"))).toBeNull();
+  expect(informationalYearAt(new Date(NaN))).toBeNull();
+});
+test.each([[BEFORE_MIDNIGHT, 2026, 2027], [CHICAGO_MIDNIGHT, 2027, 2026]] as const)("at %s accepts only %s rows", (at, year, wrongYear) => {
+  expect(decodeInformationalSnapshot(rawFor(at, year), new Date(at))).not.toBeNull();
+  expect(decodeInformationalSnapshot(rawFor(at, wrongYear), new Date(at))).toBeNull();
+});
+test.each([2026, 2027])("one-millisecond-old retrieval from the prior Chicago year refuses with %s rows", rowYear => {
+  expect(decodeInformationalSnapshot(rawFor(BEFORE_MIDNIGHT, rowYear), new Date(CHICAGO_MIDNIGHT))).toBeNull();
+});
+test("2027 keeps the exact age limit and refuses future retrieval", () => {
+  const raw = rawFor(CHICAGO_MIDNIGHT, 2027);
+  const limit = Date.parse(CHICAGO_MIDNIGHT) + 86_400_000;
+  expect(decodeInformationalSnapshot(raw, new Date(limit))).not.toBeNull();
+  expect(decodeInformationalSnapshot(raw, new Date(limit + 1))).toBeNull();
+  expect(decodeInformationalSnapshot(raw, new Date(BEFORE_MIDNIGHT))).toBeNull();
+});
+test("valid 2027 rows never appear as official in 2026 views", () => {
+  const at = new Date(CHICAGO_MIDNIGHT);
+  const snapshot = decodeInformationalSnapshot(rawFor(CHICAGO_MIDNIGHT, 2027), at)!;
+  expect(snapshot).not.toBeNull();
+  const views = buildTownship2026Views(at, snapshot);
+  expect(count2026Views(views).official).toBe(0);
+  expect(views.every(v => !v.allowReminderSignup && v.lastFileDate === undefined)).toBe(true);
+});
 test.each(["__proto__", "constructor", "prototype"])("rejects extra raw own key %s before schema normalization", key => {
   const value = fixture();
   Object.defineProperty(value.townships, key, { value: value.townships.barrington, enumerable: true });

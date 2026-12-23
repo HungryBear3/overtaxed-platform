@@ -1,8 +1,16 @@
 import { z } from "zod";
 import { TOWNSHIPS } from "@/lib/townships";
-import { DEFAULT_SOURCE_TTL_MS, type OfficialDeadlineSnapshot } from "@/lib/deadlines/official-source-state";
+import { countyCalendarDay, DEFAULT_SOURCE_TTL_MS, type OfficialDeadlineSnapshot } from "@/lib/deadlines/official-source-state";
 
+/** Historical 2026 cycle; also the only year whose capture may feed commerce. */
 export const INFORMATIONAL_YEAR = 2026;
+export type InformationalYear = 2026 | 2027;
+/** Supported calendar year in Cook County's time zone at this instant, otherwise null. */
+export function informationalYearAt(at: Date): InformationalYear | null {
+  if (!Number.isFinite(at.getTime())) return null;
+  const day = countyCalendarDay(at.getTime());
+  return day.startsWith("2026-") ? 2026 : day.startsWith("2027-") ? 2027 : null;
+}
 export const INFORMATIONAL_PARSER_VERSION = "ccao-dom/1.0.0";
 export const INFORMATIONAL_SOURCE_URL = "https://www.cookcountyassessoril.gov/assessment-calendar-and-deadlines";
 export const MAX_INFORMATIONAL_SNAPSHOT_LENGTH = 100_000;
@@ -13,7 +21,8 @@ const instant = z.string().refine(value => {
 });
 const date = z.string().refine(value => {
   const ms = Date.parse(`${value}T00:00:00Z`);
-  return /^2026-\d{2}-\d{2}$/.test(value) && Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value;
+  // The decoder additionally binds every row to the single evaluated year.
+  return /^(?:2026|2027)-\d{2}-\d{2}$/.test(value) && Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value;
 });
 const windowSchema = z.object({ noticeDate: date, openDate: date, lastFileDate: date }).strict()
   .refine(value => value.noticeDate === value.openDate && value.openDate <= value.lastFileDate);
@@ -45,6 +54,11 @@ export function decodeInformationalSnapshot(raw: string, now: Date): OfficialDea
       !Object.hasOwn(snapshot.townships, t.slug) || snapshot.townships[t.slug].townshipName !== t.name)) return null;
     const age = now.getTime() - Date.parse(snapshot.sources.assessor.retrievedAt);
     if (age < 0 || age > DEFAULT_SOURCE_TTL_MS) return null;
+    // A fresh age is not enough: evaluation, retrieval and every row must share one Chicago year.
+    const year = informationalYearAt(now);
+    if (year === null || informationalYearAt(new Date(snapshot.sources.assessor.retrievedAt)) !== year) return null;
+    if (Object.values(snapshot.townships).some(({ stages: { assessor } }) => assessor !== null &&
+      [assessor.noticeDate, assessor.openDate, assessor.lastFileDate].some(value => !value.startsWith(`${year}-`)))) return null;
     return snapshot;
   } catch { return null; }
 }

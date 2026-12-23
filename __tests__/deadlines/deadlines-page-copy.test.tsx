@@ -34,6 +34,14 @@ function snapshot(slugs: string[]): OfficialDeadlineSnapshot {
 
 const ALL = TOWNSHIPS.map((t) => t.slug);
 
+test("current calendar presents 2027 evidence without stale cycle labels", () => {
+  jest.setSystemTime(new Date("2027-10-30T15:00:00Z"));
+  const next = JSON.parse(JSON.stringify(snapshot(ALL)).replace(/2026-/g, "2027-"));
+  const { container } = render(<DeadlinesPage snapshot={next} />);
+  expect(container.textContent).toContain(`All ${ALL.length} townships, with 2027 Assessor last file dates`);
+  expect(container.textContent).not.toContain("2026");
+});
+
 beforeEach(() => { jest.useFakeTimers(); jest.setSystemTime(new Date("2026-10-30T15:00:00Z")); });
 afterEach(() => { jest.useRealTimers(); });
 

@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto"
 
 import { createCommerceSnapshotStore, type CommerceSnapshotClient } from "@/lib/deadlines/commerce-snapshot-store"
-import { INFORMATIONAL_SOURCE_URL } from "@/lib/deadlines/informational-snapshot"
+import { decodeInformationalSnapshot, INFORMATIONAL_SOURCE_URL } from "@/lib/deadlines/informational-snapshot"
 import { TOWNSHIPS } from "@/lib/townships"
 
 jest.mock("server-only", () => ({}))
@@ -84,6 +84,47 @@ test("a relationally consistent future row still fails closed", async () => {
     value: JSON.stringify({ snapshot: future, sourceBodyBase64: BODY.toString("base64") }),
   })])
   expect(await store.read(NOW)).toBeNull()
+})
+
+function rowFor(value: ReturnType<typeof snapshot>) {
+  return row({
+    retrieved_at: new Date(value.sources.assessor.retrievedAt),
+    value: JSON.stringify({ snapshot: value, sourceBodyBase64: BODY.toString("base64") }),
+  })
+}
+
+test("a valid 2027 informational capture is never readable or publishable as commerce", async () => {
+  const now = new Date("2027-01-05T16:00:00.000Z")
+  const next = snapshot("2027-01-05T15:59:00.000Z")
+  // The shared decoder accepts this capture, so only the commerce fence can refuse it.
+  expect(decodeInformationalSnapshot(JSON.stringify(next), now)).toEqual(next)
+
+  const reading = storeWith([rowFor(next)])
+  expect(await reading.store.read(now)).toBeNull()
+  expect(reading.query).not.toHaveBeenCalled()
+
+  const publishing = storeWith([])
+  expect(await publishing.store.publish(next, BODY, now)).toBe("REFUSED")
+  expect(publishing.query).not.toHaveBeenCalled()
+  expect(publishing.execute).not.toHaveBeenCalled()
+})
+
+test("commerce authority ends at Chicago midnight, not UTC midnight", async () => {
+  const last = snapshot("2027-01-01T05:59:30.000Z")
+  const before = new Date("2027-01-01T05:59:59.999Z")
+  const midnight = new Date("2027-01-01T06:00:00.000Z")
+
+  const reading = storeWith([rowFor(last)])
+  expect(await reading.store.read(before)).toEqual(last)
+  expect(await reading.store.read(midnight)).toBeNull()
+  expect(reading.query).toHaveBeenCalledTimes(1)
+
+  const publishing = storeWith([])
+  expect(await publishing.store.publish(last, BODY, midnight)).toBe("REFUSED")
+  expect(publishing.query).not.toHaveBeenCalled()
+  expect(publishing.execute).not.toHaveBeenCalled()
+  expect(await publishing.store.publish(last, BODY, before)).toBe("PUBLISHED")
+  expect(publishing.execute).toHaveBeenCalledTimes(1)
 })
 
 test("publication uses only the restricted security-definer entry point", async () => {

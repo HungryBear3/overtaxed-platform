@@ -130,7 +130,7 @@ function StatusPill({
 }
 
 function DeadlinesHero() {
-  const { COUNTS, PROVENANCE, NOTHING_VERIFIED } = useContext(CalendarContext);
+  const { COUNTS, PROVENANCE, NOTHING_VERIFIED, YEAR } = useContext(CalendarContext);
   return (
     <section className="ot-page-hero">
       <div className="ot-page-hero-inner">
@@ -150,13 +150,13 @@ function DeadlinesHero() {
             // Every township verified: no "the rest are marked pending" when
             // nothing on the page is pending.
             <>
-              All {COUNTS.official} township{COUNTS.official === 1 ? "" : "s"}, with 2026 Assessor
+              All {COUNTS.official} township{COUNTS.official === 1 ? "" : "s"}, with {YEAR} Assessor
               last file dates as published on the Cook County Assessor&apos;s calendar. Always
               confirm your exact deadline with the county before filing.
             </>
           ) : (
             <>
-              {COUNTS.official} of {COUNTS.official + COUNTS.pending} townships show a 2026 Assessor
+              {COUNTS.official} of {COUNTS.official + COUNTS.pending} townships show a {YEAR} Assessor
               last file date as published on the Cook County Assessor&apos;s calendar. Townships
               without a freshly verified date are marked pending; we do not estimate them. Always
               confirm your exact deadline with the county before filing.
@@ -232,7 +232,7 @@ function mapDotClass(status: Deadline2026Status) {
 }
 
 function DeadlineSatelliteMap() {
-  const { VIEWS } = useContext(CalendarContext);
+  const { VIEWS, YEAR } = useContext(CalendarContext);
   const [activeName, setActiveName] = useState<string | null>(null);
   const activeTownship = activeName
     ? MAP_DOTS.find((t) => t.name === activeName) ?? null
@@ -298,7 +298,7 @@ function DeadlineSatelliteMap() {
         <div className="ot-deadline-map-credit">Imagery: Esri, Maxar</div>
       </div>
       <div className="ot-deadline-map-card">
-        <div className="ot-floatcard-cycle">Cook County 2026</div>
+        <div className="ot-floatcard-cycle">Cook County {YEAR}</div>
         <div className="ot-floatcard-name">{activeTownship ? activeTitle : "Hover a township"}</div>
         <div className="ot-deadline-map-card-status">
           {activeTownship ? (
@@ -319,7 +319,7 @@ function DeadlineSatelliteMap() {
 }
 
 function TownshipsTable() {
-  const { VIEWS, COUNTS, NOTHING_VERIFIED } = useContext(CalendarContext);
+  const { VIEWS, COUNTS, NOTHING_VERIFIED, YEAR } = useContext(CalendarContext);
   const [filter, setFilter] = useState<"all" | Deadline2026Status>("all");
   const [sort, setSort] = useState<"soonest" | "alpha">("soonest");
 
@@ -354,9 +354,9 @@ function TownshipsTable() {
     <section className="ot-tbl-section">
       <div className="ot-tbl-inner">
         <div className="ot-tbl-head">
-          <h2 className="ot-h2">Official 2026 township deadlines.</h2>
+          <h2 className="ot-h2">Official {YEAR} township deadlines.</h2>
           <p className="ot-tbl-note" style={{ fontSize: 14, color: "var(--ink-soft, #6b6258)", margin: "4px 0 0", maxWidth: "62ch" }}>
-            Dates shown are the Cook County Assessor&apos;s official 2026 Last File Date.
+            Dates shown are the Cook County Assessor&apos;s official {YEAR} Last File Date.
             {" "}Townships marked &ldquo;{PENDING_LABEL}&rdquo; do not have a freshly verified
             official date here. We do not estimate missing dates or infer whether the county has posted them.{" "}
             Confirm any date on the{" "}
@@ -399,7 +399,7 @@ function TownshipsTable() {
               <tr>
                 <th scope="col">Township</th>
                 <th scope="col">Status</th>
-                <th scope="col">Official 2026 deadline</th>
+                <th scope="col">Official {YEAR} deadline</th>
                 <th scope="col">Days</th>
                 <th scope="col" aria-label="Open township page" />
               </tr>
@@ -485,7 +485,7 @@ function BottomCheckCta() {
  * "Pending official date" — never an inferred window.
  */
 function TownshipGrid() {
-  const { VIEWS } = useContext(CalendarContext);
+  const { VIEWS, YEAR } = useContext(CalendarContext);
   const order: Deadline2026Status[] = ["open", "upcoming", "closed", "pending"];
   const heads: Record<Deadline2026Status, string> = {
     open: "Open now",
@@ -506,7 +506,7 @@ function TownshipGrid() {
           <div>
             <h2 className="ot-h2">Township deadlines at a glance.</h2>
             <p className="ot-fullmap-sub">
-              Grouped by the Assessor&apos;s official 2026 status. &ldquo;{PENDING_LABEL}&rdquo;
+              Grouped by the Assessor&apos;s official {YEAR} status. &ldquo;{PENDING_LABEL}&rdquo;
               means{" "}
               we do not have a freshly verified official date here{" "}
               — confirm yours before filing.

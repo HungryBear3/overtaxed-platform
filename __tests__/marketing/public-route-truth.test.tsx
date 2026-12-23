@@ -36,6 +36,7 @@ jest.mock("@/lib/deadlines-2026", () => {
   const actual = jest.requireActual("@/lib/deadlines-2026");
   return {
     ...actual,
+    buildCurrentTownshipViews: () => actual.buildCurrentTownshipViews(mockNow ?? new Date(), mockSnapshot),
     buildTownship2026Views: () =>
       actual.buildTownship2026Views(mockNow ?? new Date(), mockSnapshot),
   };
