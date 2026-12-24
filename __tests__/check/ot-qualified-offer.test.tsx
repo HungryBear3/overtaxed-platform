@@ -124,6 +124,22 @@ describe('checkout acknowledgment gate: offline synthetic component integration'
     return { container, form, sessionCalls }
   }
 
+  test.each([true, false])('open T2 acknowledgment follows product and requires consent: neutral=%s', async neutral => {
+    const { form, sessionCalls } = await gatedCheckout(neutral, 'open')
+    const status = screen.getByRole('status')
+    expect(status.textContent).toContain(neutral ? NEUTRAL_REPORT_NAME : 'you review it, sign it, and file it')
+    expect(status.textContent).not.toMatch(/analysis only|isn.t confirmed|case for an appeal|not been charged/i)
+    const ack = screen.getByRole('checkbox') as HTMLInputElement
+    expect(ack.checked).toBe(false)
+    await act(async () => { fireEvent.submit(form) })
+    expect(sessionCalls()).toHaveLength(1)
+    fireEvent.click(ack)
+    await act(async () => { fireEvent.submit(form) })
+    expect(sessionCalls()).toHaveLength(2)
+    expect(JSON.parse(sessionCalls()[1][1].body)).toMatchObject({tier:'T2', analysisAcknowledged:true, acknowledgmentToken:'synthetic-token'})
+    expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false)
+  })
+
   test.each(['closed', 'unknown', 'future_cycle'])('neutral checkout refuses a %s window without appeal-analysis copy', async status => {
     const { container, form, sessionCalls } = await gatedCheckout(true, status)
     expect(screen.getByRole('status').textContent).toContain('We cannot accept this order')

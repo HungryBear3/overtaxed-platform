@@ -160,7 +160,7 @@ describe("OT home free-check flow", () => {
       source: "Cook County Open Data - Parcel Sales",
     });
 
-    render(<HomePage />);
+    render(<HomePage neutralReport />);
 
     fireEvent.change(screen.getAllByPlaceholderText("123 S Sample Ave, La Grange IL")[1], {
       target: { value: "5236 N Kenmore Ave, Chicago IL 60640" },

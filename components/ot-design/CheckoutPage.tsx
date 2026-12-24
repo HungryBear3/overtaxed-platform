@@ -1,5 +1,6 @@
 "use client"
 import Link from "next/link"
+import { CC_10 } from "@/lib/copy/canonical"
 import { useEffect, useRef, useState } from "react"
 import { useRouter } from "next/navigation"
 import { getAnonymousGaIdentifiersForRequest } from "@/lib/analytics/ga4"
@@ -158,12 +159,8 @@ export default function CheckoutPage({ initialPlan = "diy", neutralReport = fals
       setError("Preview checkout disabled — Stripe is not called in this environment.")
       return
     }
-    // Refused here as well as in the button, so no submit path can acknowledge
-    // an analysis-only order for the neutral report.
-    if (neutralReport && gate?.code === "T2_ACKNOWLEDGMENT_REQUIRED") {
-      setError(NEUTRAL_WINDOW_REFUSAL)
-      return
-    }
+    // The server also issues T2 acknowledgments after its open-window checks.
+    if (isAcknowledgmentGate && (isNeutralRefusal || !analysisAcknowledged || !gate.acknowledgmentToken)) return
     const tier = PLAN_TO_TIER[planId]
     if (!tier) return
     // One request, and at most one begin_checkout, per intent.
@@ -215,6 +212,7 @@ export default function CheckoutPage({ initialPlan = "diy", neutralReport = fals
         if (["T2_ACKNOWLEDGMENT_REQUIRED", "T3_WINDOW_BLOCKED", "NOTICE_REVIEW_REQUIRED", "ADDRESS_AMBIGUOUS"].includes(data.code)) {
           outcomeRecorded = true
           recordOutcome(() => analytics.checkoutBlocked(tier, blockedReason))
+          setAnalysisAcknowledged(false)
           setGate(data)
           setLoading(false)
           return
@@ -243,7 +241,8 @@ export default function CheckoutPage({ initialPlan = "diy", neutralReport = fals
   }
 
   const isAcknowledgmentGate = gate?.code === "T2_ACKNOWLEDGMENT_REQUIRED"
-  const isNeutralRefusal = neutralReport && isAcknowledgmentGate
+  const isOpenAcknowledgment = isAcknowledgmentGate && gate.window?.status === "open"
+  const isNeutralRefusal = neutralReport && isAcknowledgmentGate && !isOpenAcknowledgment
   const isT3Blocked = gate?.code === "T3_WINDOW_BLOCKED" || gate?.code === "NOTICE_REVIEW_REQUIRED"
   const isAmbiguous = gate?.code === "ADDRESS_AMBIGUOUS"
 
@@ -331,7 +330,18 @@ export default function CheckoutPage({ initialPlan = "diy", neutralReport = fals
                   </div>
                 )}
 
-                {isAcknowledgmentGate && !neutralReport && (
+                {isOpenAcknowledgment && (
+                  <div style={gateCardStyle} role="status">
+                    <strong>{neutralReport ? NEUTRAL_REPORT_NAME : "DIY Appeal Packet"}</strong>
+                    <p style={{ margin: "8px 0" }}>{neutralReport ? NEUTRAL_REPORT_LIMITS : CC_10}</p>
+                    <label style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+                      <input type="checkbox" checked={analysisAcknowledged} onChange={(e) => setAnalysisAcknowledged(e.target.checked)} />
+                      <span>{neutralReport ? "I understand I am ordering a records report only. OverTaxed IL will not file an appeal for me." : "I understand I review, sign and file the packet myself."}</span>
+                    </label>
+                  </div>
+                )}
+
+                {isAcknowledgmentGate && !isOpenAcknowledgment && !neutralReport && (
                   <div style={gateCardStyle} role="status">
                     <strong>{gate.window?.status === "closed" ? "Your township's appeal window is closed right now." : "Your township's official window isn't confirmed yet."}</strong>
                     <p style={{ margin: "8px 0" }}>
@@ -405,7 +415,7 @@ export default function CheckoutPage({ initialPlan = "diy", neutralReport = fals
                   <button
                     type="submit"
                     className="ot-cta ot-cta-block ot-cta-tall"
-                    disabled={loading || previewMode || (isAcknowledgmentGate && !analysisAcknowledged) || (isAmbiguous && !selectedPin) || (showNoticeForm && (!noticeDate || !noticeAddress))}
+                    disabled={loading || previewMode || (isAcknowledgmentGate && (!analysisAcknowledged || !gate.acknowledgmentToken)) || (isAmbiguous && !selectedPin) || (showNoticeForm && (!noticeDate || !noticeAddress))}
                   >
                     {loading ? (neutralReport ? "Checking report availability…" : "Checking eligibility…") : isAmbiguous ? "Use this property" : isAcknowledgmentGate || showNoticeForm ? "Confirm and continue" : "Continue to payment →"}
                   </button>

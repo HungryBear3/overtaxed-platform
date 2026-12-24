@@ -93,7 +93,7 @@ async function savedText(scope: Element) {
 async function heroSubmit(data: unknown, pin?: string) {
   const fetchMock = jest.fn(async () => ok(data))
   ;(globalThis as any).fetch = fetchMock
-  const view = render(<HomePage />)
+  const view = render(<HomePage neutralReport />)
   const hero = view.container.querySelector('#hero-check') as HTMLElement
   let form = hero.querySelector('form.ot-check-card') as HTMLFormElement
   if (pin) {
@@ -144,7 +144,7 @@ function expectShortfallCard(scope: HTMLElement) {
 
 describe('records-first card on both surfaces', () => {
   test('/check numeric: CC-02, prominent rows, limits, then lower-weight CC-05; save carries figures', async () => {
-    const { container } = render(<FreeCheckResult result={numericResult()} />)
+    const { container } = render(<FreeCheckResult neutralReport result={numericResult()} />)
     expectNumericCard(container)
     const saved = await savedText(container)
     expect(saved.includes(brief.subject) && saved.includes(brief.median)).toBe(true)
@@ -156,7 +156,7 @@ describe('records-first card on both surfaces', () => {
     expect(completed).toHaveBeenCalledTimes(1)
   })
   test('/check proven shortfall: card and device save state fewer than 3', async () => {
-    const { container } = render(<FreeCheckResult result={shortfallResult()} />)
+    const { container } = render(<FreeCheckResult neutralReport result={shortfallResult()} />)
     expectShortfallCard(container)
     expect((await savedText(container)).includes('Fewer than 3 properties met the comparison rules.')).toBe(true)
   })
@@ -178,7 +178,7 @@ const DISTRUST: Array<[string, () => any]> = [
 
 describe.each(DISTRUST)('never infers a shortfall: %s', (_label, make) => {
   test('/check fallback and device save', async () => {
-    const { container } = render(<FreeCheckResult result={make()} />)
+    const { container } = render(<FreeCheckResult neutralReport result={make()} />)
     expect(container.querySelector('[data-testid="records-first"]')).toBeNull()
     expect(container.querySelector('[data-testid="free-comparison-unavailable"]')).not.toBeNull()
     expect(text(container).includes('Fewer than 3')).toBe(false)
@@ -197,7 +197,7 @@ describe.each(DISTRUST)('never infers a shortfall: %s', (_label, make) => {
 })
 
 test('/check missing subject assessment never claims a shortfall', () => {
-  const { container } = render(<FreeCheckResult result={shortfallResult({ noAssessedValue: true })} />)
+  const { container } = render(<FreeCheckResult neutralReport result={shortfallResult({ noAssessedValue: true })} />)
   expect(text(container).includes('Fewer than 3')).toBe(false)
   expect(keep(container)).toBeNull()
 })
@@ -209,7 +209,7 @@ describe('preview identity', () => {
     ['numeric preview_noop mode', () => numericResult({ mode: 'preview_noop' })],
     ['shortfall preview_noop mode', () => shortfallResult({ mode: 'preview_noop' })],
   ])('/check real-source %s: sample identity, no records-first, no device save', (_l, make) => {
-    const { container } = render(<FreeCheckResult result={make()} />)
+    const { container } = render(<FreeCheckResult neutralReport result={make()} />)
     expect(container.querySelector('[data-testid="free-check-sample-identity"]')).not.toBeNull()
     expect(container.querySelector('[data-testid="records-first"]')).toBeNull()
     expect(keep(container)).toBeNull()
@@ -238,10 +238,10 @@ describe('preview identity', () => {
 describe('offer eligibility unchanged', () => {
   const offer = (scope: Element) => scope.querySelector('a[href="/checkout?plan=diy"]')
   test('/check positive and negative', () => {
-    const yes = render(<FreeCheckResult result={supportiveResult(OPEN_WINDOW)} />)
+    const yes = render(<FreeCheckResult neutralReport result={supportiveResult(OPEN_WINDOW)} />)
     expect(text(offer(yes.container))).toBe(`${NEUTRAL_REPORT_NAME} ${NEUTRAL_REPORT_PRICE}`)
     yes.unmount()
-    const no = render(<FreeCheckResult result={supportiveResult({ ...OPEN_WINDOW, allowCheckout: false })} />)
+    const no = render(<FreeCheckResult neutralReport result={supportiveResult({ ...OPEN_WINDOW, allowCheckout: false })} />)
     expect(offer(no.container)).toBeNull()
   })
   test('homepage positive and negative', async () => {
@@ -285,7 +285,7 @@ describe('stale and mismatched responses', () => {
   test('homepage hero: delayed success and rejection after edit never land; the new request does', async () => {
     const a = deferred(), b = deferred(), c = deferred()
     ;(globalThis as any).fetch = jest.fn().mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise).mockReturnValueOnce(c.promise)
-    const { container } = render(<HomePage />)
+    const { container } = render(<HomePage neutralReport />)
     const hero = container.querySelector('#hero-check') as HTMLElement
     const form = hero.querySelector('form.ot-check-card') as HTMLFormElement
     const input = form.querySelector('input[type="text"]')!
@@ -308,7 +308,7 @@ describe('stale and mismatched responses', () => {
   test('homepage: sticky edit cancels the hero request; only the sticky result lands', async () => {
     const a = deferred(), b = deferred()
     ;(globalThis as any).fetch = jest.fn().mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise)
-    const { container } = render(<HomePage />)
+    const { container } = render(<HomePage neutralReport />)
     const hero = container.querySelector('#hero-check') as HTMLElement
     const form = hero.querySelector('form.ot-check-card') as HTMLFormElement
     fireEvent.change(form.querySelector('input[type="text"]')!, { target: { value: '100 Test St' } })

@@ -134,7 +134,7 @@ async function checkSelectCandidate(second: unknown) {
 async function heroSubmit(data: unknown, pin?: string) {
   const fetchMock = jest.fn(async (..._args: any[]) => ok(data))
   ;(globalThis as any).fetch = fetchMock
-  const view = render(<HomePage />)
+  const view = render(<HomePage neutralReport />)
   const hero = view.container.querySelector('#hero-check') as HTMLElement
   let form = hero.querySelector('form.ot-check-card') as HTMLFormElement
   if (pin) {
@@ -152,7 +152,7 @@ async function heroSubmit(data: unknown, pin?: string) {
 async function stickySubmit(data: unknown) {
   const fetchMock = jest.fn(async (..._args: any[]) => ok(data))
   ;(globalThis as any).fetch = fetchMock
-  const view = render(<HomePage />)
+  const view = render(<HomePage neutralReport />)
   const hero = view.container.querySelector('#hero-check') as HTMLElement
   const sticky = view.container.querySelector('input[aria-label="Property address"]') as HTMLInputElement
   fireEvent.change(sticky, { target: { value: '100 Test St' } })
@@ -247,7 +247,7 @@ const PREVIEW_SUPPORTIVE: Array<[string, () => any]> = [
 
 describe('/check offers', () => {
   test.each(PREVIEW_SUPPORTIVE)('supportive/open/allowCheckout %s renders a labelled sample with no offer', (_l, make) => {
-    const { container } = render(<FreeCheckResult result={make()} />)
+    const { container } = render(<FreeCheckResult neutralReport result={make()} />)
     expect(container.querySelector('[data-testid="free-check-sample-identity"]')).not.toBeNull()
     expect(offer(container)).toBeNull()
     expect(text(container)).not.toContain(OFFER_TEXT)
@@ -255,20 +255,20 @@ describe('/check offers', () => {
   test('preview published through the form never offers', async () => {
     const { onResult } = await checkSubmit({ ...supportiveResult(OPEN_WINDOW), preview: true }, SUBJECT_PIN)
     expect(onResult).toHaveBeenCalledTimes(1)
-    const { container } = render(<FreeCheckResult result={onResult.mock.calls[0][0]} />)
+    const { container } = render(<FreeCheckResult neutralReport result={onResult.mock.calls[0][0]} />)
     expect(offer(container)).toBeNull()
   })
   test('positive control: genuine flat supportive/open result keeps the unchanged offer', async () => {
     const data = withSubject(supportiveResult(OPEN_WINDOW), { pin: '16012160010000' })
     const { onResult } = await checkSubmit(data, SUBJECT_PIN)
     expect(onResult).toHaveBeenCalledTimes(1)
-    const { container } = render(<FreeCheckResult result={onResult.mock.calls[0][0]} />)
+    const { container } = render(<FreeCheckResult neutralReport result={onResult.mock.calls[0][0]} />)
     expect(NEUTRAL_REPORT_PRICE).toBe('$69')
     expect(text(offer(container))).toBe(OFFER_TEXT)
   })
   test('altered disclosure resolves to CC-05 with no offer and no wire disclosure', () => {
     const tampered = 'Tampered disclosure: this check guarantees a reduction.'
-    const { container } = render(<FreeCheckResult result={{ ...supportiveResult(OPEN_WINDOW), disclosure: tampered }} />)
+    const { container } = render(<FreeCheckResult neutralReport result={{ ...supportiveResult(OPEN_WINDOW), disclosure: tampered }} />)
     expect(offer(container)).toBeNull()
     expect(text(container)).toContain(CC_05)
     expect(text(container)).not.toContain(tampered)
@@ -408,7 +408,7 @@ describe('late responses', () => {
   test('homepage hero: late stale success is ignored, the active request stays locked, and its rejection lands', async () => {
     const a = deferred(), b = deferred()
     ;(globalThis as any).fetch = jest.fn().mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise)
-    const { container } = render(<HomePage />)
+    const { container } = render(<HomePage neutralReport />)
     const hero = container.querySelector('#hero-check') as HTMLElement
     const form = hero.querySelector('form.ot-check-card') as HTMLFormElement
     const input = form.querySelector('input[type="text"]')!

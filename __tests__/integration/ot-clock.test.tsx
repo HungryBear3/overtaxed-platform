@@ -15,7 +15,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 
 import HomePage from '@/components/ot-design/HomePage'
 import { CC_02, CC_03, CC_10 } from '@/lib/copy/canonical'
-import { NEUTRAL_REPORT_NAME, NEUTRAL_REPORT_PRICE } from '@/lib/copy/neutral-report'
+import { NEUTRAL_REPORT_NAME, NEUTRAL_REPORT_PRICE, NEUTRAL_REPORT_LIMITS } from '@/lib/copy/neutral-report'
 import { RESOLUTION_SOURCE, townshipKeyFromName, type TownshipResolution } from '@/lib/deadlines/township-resolution'
 import { getFreeCheckAppealWindowStatus } from '@/lib/free-check-appeal-window'
 import { canonicalFreeCheckOutcome } from '@/lib/free-check-outcome-contract'
@@ -99,8 +99,8 @@ async function runCheck(windowOverrides: Record<string, unknown> = {}) {
   expect(document.querySelector('.ot-check-result')).not.toBeNull()
 }
 
-async function showResult(windowOverrides: Record<string, unknown> = {}) {
-  const page = render(<HomePage />)
+async function showResult(windowOverrides: Record<string, unknown> = {}, neutralReport = false) {
+  const page = render(<HomePage neutralReport={neutralReport} />)
   await runCheck(windowOverrides)
   return page
 }
@@ -424,11 +424,11 @@ describe('freshness at load', () => {
 })
 
 describe('a page left open', () => {
-  it('expires by timer exactly at the canonical expiry and keeps everything else', async () => {
-    await showResult()
+  it.each([false, true])('expires by timer exactly at the canonical expiry and keeps everything else (neutral=%s)', async neutral => {
+    await showResult({}, neutral)
     const price = () => document.querySelector('#pricing .ot-pcompare-price-amount')?.textContent
     const requests = (global.fetch as unknown as jest.Mock).mock.calls.length
-    expect(view().offer?.textContent).toBe(`${NEUTRAL_REPORT_NAME} ${NEUTRAL_REPORT_PRICE}`)
+    expect(view().offer?.textContent).toBe(neutral ? `${NEUTRAL_REPORT_NAME} ${NEUTRAL_REPORT_PRICE}` : 'DIY Appeal Packet $69')
     expect(price()).toBe('$69')
 
     advance(SERVING_MS - 1)
@@ -443,7 +443,7 @@ describe('a page left open', () => {
     expect(panel.textContent).toContain(CC_03)
     expect(panel.textContent).toContain('$30,000')
     expect(price()).toBe('$69')
-    expect(document.querySelector('#pricing')?.textContent).toContain(CC_10)
+    expect(document.querySelector('#pricing')?.textContent).toContain(neutral ? NEUTRAL_REPORT_LIMITS : CC_10)
     expect(global.fetch).toHaveBeenCalledTimes(requests)
   })
 
