@@ -1,4 +1,5 @@
 import "server-only"
+import { computePropertyBindingFingerprint } from "@/lib/fulfillment/artifact-digest"
 import { trustedPaymentAuthority } from "./payment-authority"
 import { NEUTRAL_REPORT_COMMERCE_POLICY } from "@/lib/commerce/neutral-report-policy"
 import { Prisma } from "@prisma/client"
@@ -8,13 +9,16 @@ import { MAX_CAPTURE_BYTES, type AdmissionCapture } from "./neutral-admission-ca
 
 const CAPTURE_LIFETIME_MS = 86_400_000
 
-type Deposit = AdmissionCapture["binding"] & {orderId:string;sourceContentSha256:string;deadlineIdentitySha256:string}
+type Deposit = AdmissionCapture["binding"] & {orderId:string;propertyPin:string;propertyAddress?:string;sourceContentSha256:string;deadlineIdentitySha256:string}
 /** Must run within the reservation transaction. Throw, never commit a half-bound order. */
 export async function bindCapture(tx:NeutralDbExecutor,id:string,input:Deposit,payload:AdmissionCapture["payload"]) {
+  if (!input.propertyAddress?.trim()) throw new Error("Missing checkout address")
+  // PIN-only reservation hashes authorize generation, not customer delivery.
+  const binding=computePropertyBindingFingerprint({orderId:input.orderId,propertyPin:input.propertyPin,propertyAddress:input.propertyAddress})
   const serialized=JSON.stringify(payload)
   if(Buffer.byteLength(serialized)>MAX_CAPTURE_BYTES) throw new Error("Capture size")
-  await tx.$executeRaw(Prisma.sql`INSERT INTO public.ot_admission_capture (reservation_id,admission_sha256,payload)
-    SELECT r.id,r.admission_sha256,${serialized} FROM public.ot_neutral_report_reservation r
+  await tx.$executeRaw(Prisma.sql`INSERT INTO public.ot_admission_capture (reservation_id,admission_sha256,payload,delivery_binding)
+    SELECT r.id,r.admission_sha256,${serialized},${binding} FROM public.ot_neutral_report_reservation r
     WHERE r.id=${id} AND r.order_id=${input.orderId} AND r.status='RESERVED' AND r.admission_sha256=${input.admissionSha256}
       AND r.data_evidence_sha256=${input.dataEvidenceSha256} AND r.deadline_evidence_sha256=${input.deadlineEvidenceSha256}
     ON CONFLICT DO NOTHING`)
@@ -23,6 +27,7 @@ export async function bindCapture(tx:NeutralDbExecutor,id:string,input:Deposit,p
   const rows=await tx.$queryRaw<{id:string;oldest:Date}[]>(Prisma.sql`SELECT r.id, LEAST(r.official_oldest_retrieved_at,r.deadline_retrieved_at) AS oldest FROM public.ot_neutral_report_reservation r
     JOIN public.ot_admission_capture c ON c.reservation_id=r.id AND c.admission_sha256=r.admission_sha256
     WHERE r.id=${id} AND r.order_id=${input.orderId} AND r.status='RESERVED'
+      AND c.delivery_binding=${binding}
       AND r.source_content_sha256=${input.sourceContentSha256} AND r.deadline_identity_sha256=${input.deadlineIdentitySha256}
       AND LEAST(r.official_oldest_retrieved_at,r.deadline_retrieved_at) >= clock_timestamp() - ${CAPTURE_LIFETIME_MS} * interval '1 millisecond'
       AND (r.admission_sha256<>${input.admissionSha256} OR c.payload=${serialized})`)

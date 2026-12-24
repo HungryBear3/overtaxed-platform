@@ -26,7 +26,7 @@ type Context = {
 
 const contextSql = (orderId:string) => Prisma.sql`
  SELECT r."id" AS "reservationId",r."order_id" AS "orderId",r."status"::text AS "reservationStatus",
- r."policy_version" AS "policyVersion",r."property_fingerprint" AS "propertyFingerprint",
+ r."policy_version" AS "policyVersion",c."delivery_binding" AS "propertyFingerprint",
  r."bundle_sha256" AS "bundleSha256",r."data_evidence_sha256" AS "dataEvidenceSha256",
  r."deadline_evidence_sha256" AS "deadlineEvidenceSha256",r."manifest_sha256" AS "manifestSha256",
  r."private_references" AS "privateReferences",o."status" AS "orderStatus",o."stripeSessionId",
@@ -36,7 +36,7 @@ const contextSql = (orderId:string) => Prisma.sql`
  q."payment_binding_sha256" AS "reviewPaymentSha256",q."property_binding_fingerprint" AS "reviewPropertyFingerprint",
  q."policy_version" AS "reviewPolicyVersion"
  ,q."reviewer_week_start" AS "reviewWeekStart",q."started_at" AS "reviewStartedAt"
- FROM "ot_neutral_report_reservation" r JOIN "ot_neutral_runtime_order" o ON o."id"=r."order_id"
+ FROM "ot_neutral_report_reservation" r JOIN public.ot_admission_capture c ON c.reservation_id=r.id AND c.admission_sha256=r.admission_sha256 JOIN "ot_neutral_runtime_order" o ON o."id"=r."order_id"
  LEFT JOIN "ot_neutral_runtime_payment_binding" b ON b."order_id"=o."id" AND b."session_id"=o."stripeSessionId"
  LEFT JOIN "ot_neutral_runtime_settlement_reversal" x ON x."payment_intent"=b."payment_intent"
  LEFT JOIN "ot_neutral_qa_review" q ON q."reservation_id"=r."id"

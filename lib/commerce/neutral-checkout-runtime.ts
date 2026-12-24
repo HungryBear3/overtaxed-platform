@@ -50,7 +50,7 @@ export function neutralAdmissionSha256(input: unknown): string {
   return createHash("sha256").update(JSON.stringify(input)).digest("hex")
 }
 
-export async function reserveNeutralCheckout(input: { capture: AdmissionCapture["payload"]; orderId: string; propertyPin: string; dataEvidenceSha256: string; sourceContentSha256: string; officialRetrievedAt: string; officialOldestRetrievedAt:string; deadlineEvidenceSha256: string; deadlineIdentitySha256: string; deadlineRetrievedAt: string; admissionSha256: string }) {
+export async function reserveNeutralCheckout(input: { propertyAddress:string; capture: AdmissionCapture["payload"]; orderId: string; propertyPin: string; dataEvidenceSha256: string; sourceContentSha256: string; officialRetrievedAt: string; officialOldestRetrievedAt:string; deadlineEvidenceSha256: string; deadlineIdentitySha256: string; deadlineRetrievedAt: string; admissionSha256: string }) {
   const { reserveNeutralCheckoutOrder } = await import("@/lib/fulfillment-runtime/neutral-report-repository")
   return reserveNeutralCheckoutOrder(input)
 }

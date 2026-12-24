@@ -37,7 +37,7 @@ test("reservation and immutable evidence have one commit boundary",async()=>{
     await client.query(`INSERT INTO ot_order VALUES ($1,$2,'T2','CHECKOUT_PENDING','price_test','prod_test',NULL,0,6900,'usd',$3)`,[orderId,propertyPin,{policyVersion:NEUTRAL_REPORT_COMMERCE_POLICY.version}])
     const db=createNeutralTransactionExecutor(client)
     const at=new Date(Date.now()-5000).toISOString()
-    const input={orderId,propertyPin,officialRetrievedAt:at,officialOldestRetrievedAt:at,deadlineRetrievedAt:at,
+    const input={orderId,propertyPin,propertyAddress:"100 Example Street",officialRetrievedAt:at,officialOldestRetrievedAt:at,deadlineRetrievedAt:at,
       admissionSha256:"a".repeat(64),dataEvidenceSha256:"b".repeat(64),deadlineEvidenceSha256:"c".repeat(64),sourceContentSha256:"d".repeat(64),deadlineIdentitySha256:"e".repeat(64),
       capture:{version:1,pages:[{at,bytes:"W10="}],calendar:{at,bytes:"W10="}}}
     async function reserve(value:typeof input){
@@ -53,6 +53,7 @@ test("reservation and immutable evidence have one commit boundary",async()=>{
     expect((await client.query("SELECT id FROM ot_neutral_report_reservation")).rowCount).toBe(0)
     await client.query(readFileSync("prisma/qualification/ot-admission-capture.sql","utf8"))
     expect(await reserve(input)).toBe(true)
+    expect(await reserve({...input,propertyAddress:"101 Different Road"})).toBe(false)
     expect(await reserve({...input,admissionSha256:"f".repeat(64)})).toBe(true)
     expect(await reserve({...input,sourceContentSha256:"f".repeat(64)})).toBe(false)
     expect((await client.query("SELECT admission_sha256,payload FROM ot_admission_capture")).rows).toEqual([{admission_sha256:input.admissionSha256,payload:JSON.stringify(input.capture)}])

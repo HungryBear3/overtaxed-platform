@@ -1,5 +1,6 @@
 /** @jest-environment node */
 import { readCapture } from "@/lib/fulfillment-runtime/neutral-admission-store"
+import { exercisePaidDownload } from "@/tests/fixtures/neutral-paid-download.fixture"
 import { Client } from "pg"
 import { execFileSync } from "node:child_process"
 import { readFileSync, mkdtempSync, rmSync } from "node:fs"
@@ -83,7 +84,7 @@ test("sealed records → disposable PostgreSQL → synthetic settlement → priv
       const {capture,sourceContentSha256,officialRetrievedAt,officialOldestRetrievedAt}=official
       const noFetch=jest.fn(async()=>{throw Error('reacquisition')});globalThis.fetch=noFetch
       await client.query('BEGIN; SET LOCAL ROLE ot_neutral_runtime')
-      const reserve=await reserveNeutralCheckoutOrder({orderId,propertyPin:pin,...capture.binding,capture:capture.payload,sourceContentSha256,officialRetrievedAt,officialOldestRetrievedAt,deadlineIdentitySha256:neutralDeadlineEvidence(window)!.identitySha256,deadlineRetrievedAt:capture.payload.calendar.at},{db:mockDb})
+      const reserve=await reserveNeutralCheckoutOrder({orderId,propertyPin:pin,propertyAddress:"100 Example Street",...capture.binding,capture:capture.payload,sourceContentSha256,officialRetrievedAt,officialOldestRetrievedAt,deadlineIdentitySha256:neutralDeadlineEvidence(window)!.identitySha256,deadlineRetrievedAt:capture.payload.calendar.at},{db:mockDb})
       expect(reserve.ok).toBe(true)
       await client.query('COMMIT')
       await client.query(`UPDATE ot_order SET status='PAID',"stripeSessionId"=$2,"settledAmountCents"=6900,"settledCurrency"='usd',"amountPaid"=69 WHERE id=$1`,[orderId,'session_'+status])
@@ -107,6 +108,9 @@ test("sealed records → disposable PostgreSQL → synthetic settlement → priv
       expect(stored?.write.csv.length).toBeGreaterThan(0)
       expect(mockStore.size).toBe(before);expect(noFetch).not.toHaveBeenCalled()
       await client.query('COMMIT')
+      if(!stored)throw Error('no confirmed bundle')
+      await exercisePaidDownload(client,orderId,pin,stored.write,generated.receipt)
+      expect(noFetch).not.toHaveBeenCalled()
     }
   }catch(error){
     if(!started) throw new Error(readFileSync(join(root,"pg.log"),"utf8"))

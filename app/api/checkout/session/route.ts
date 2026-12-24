@@ -1032,7 +1032,7 @@ export async function POST(req: NextRequest) {
       if (!neutralEvidence) return NextResponse.json({ error: "Checkout is temporarily unavailable.", code: "NEUTRAL_EVIDENCE_UNAVAILABLE" }, { status: 503 })
       try {
         const { reserveNeutralCheckout } = await import("@/lib/commerce/neutral-checkout-runtime")
-        const reserved = await reserveNeutralCheckout({ orderId: order.id, propertyPin: snapshot.pin, ...neutralEvidence })
+        const reserved = await reserveNeutralCheckout({ ...neutralEvidence, orderId: order.id, propertyPin: snapshot.pin, propertyAddress: resolvedPropertyAddress })
         if (reserved.ok && "evidenceExpiresAt" in reserved && Number.isSafeInteger(reserved.evidenceExpiresAt)) {
           // Hold two hours for generation after the latest permitted payment.
           // Report generation accepts 2026 UTC only, even for a fresh capture.
