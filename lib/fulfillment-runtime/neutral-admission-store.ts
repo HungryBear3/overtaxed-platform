@@ -6,6 +6,8 @@ import type { NeutralDbExecutor } from "./neutral-db-executor"
 import type { NeutralOrderAuthority } from "./neutral-order-authority"
 import { MAX_CAPTURE_BYTES, type AdmissionCapture } from "./neutral-admission-capture"
 
+const CAPTURE_LIFETIME_MS = 86_400_000
+
 type Deposit = AdmissionCapture["binding"] & {orderId:string;sourceContentSha256:string;deadlineIdentitySha256:string}
 /** Must run within the reservation transaction. Throw, never commit a half-bound order. */
 export async function bindCapture(tx:NeutralDbExecutor,id:string,input:Deposit,payload:AdmissionCapture["payload"]) {
@@ -22,11 +24,10 @@ export async function bindCapture(tx:NeutralDbExecutor,id:string,input:Deposit,p
     JOIN public.ot_admission_capture c ON c.reservation_id=r.id AND c.admission_sha256=r.admission_sha256
     WHERE r.id=${id} AND r.order_id=${input.orderId} AND r.status='RESERVED'
       AND r.source_content_sha256=${input.sourceContentSha256} AND r.deadline_identity_sha256=${input.deadlineIdentitySha256}
-      AND r.official_oldest_retrieved_at >= clock_timestamp()-interval '24 hours'
-      AND r.deadline_retrieved_at >= clock_timestamp()-interval '24 hours'
+      AND LEAST(r.official_oldest_retrieved_at,r.deadline_retrieved_at) >= clock_timestamp() - ${CAPTURE_LIFETIME_MS} * interval '1 millisecond'
       AND (r.admission_sha256<>${input.admissionSha256} OR c.payload=${serialized})`)
   if(rows.length!==1 || !Number.isFinite(rows[0].oldest?.getTime())) throw new Error("Capture binding conflict")
-  return rows[0].oldest.getTime()+86_400_000
+  return rows[0].oldest.getTime()+CAPTURE_LIFETIME_MS
 }
 export async function readCapture(db: Pick<NeutralDbExecutor,"$queryRaw">,a:NeutralOrderAuthority) {
   const rows=await db.$queryRaw<{payload:string}[]>(Prisma.sql`SELECT c.payload FROM public.ot_admission_capture c
