@@ -156,6 +156,11 @@ export async function intendNeutralStripeCheckout(input:{orderId:string;checkout
   const rows=await db.$queryRaw<Array<{id:string}>>(Prisma.sql`INSERT INTO "ot_neutral_checkout_attempt" ("id","reservation_id","order_id","checkout_key","idempotency_key","contract_sha256") SELECT ${id},r."id",r."order_id",${input.checkoutKey},${input.idempotencyKey},${input.contractSha256} FROM "ot_neutral_report_reservation" r WHERE r."order_id"=${input.orderId} AND r."status"='RESERVED' ON CONFLICT ("idempotency_key") DO UPDATE SET "idempotency_key"=EXCLUDED."idempotency_key" WHERE "ot_neutral_checkout_attempt"."order_id"=EXCLUDED."order_id" AND "ot_neutral_checkout_attempt"."reservation_id"=EXCLUDED."reservation_id" AND "ot_neutral_checkout_attempt"."checkout_key"=EXCLUDED."checkout_key" AND "ot_neutral_checkout_attempt"."contract_sha256"=EXCLUDED."contract_sha256" RETURNING "id"`)
   return rows[0]?.id??null
 }
-export async function observeNeutralStripeCheckout(attemptId:string,session:{id:string;status:string|null}):Promise<boolean>{
- const count=await db.$executeRaw(Prisma.sql`UPDATE "ot_neutral_checkout_attempt" SET "status"='SESSION_OBSERVED',"stripe_session_id"=${session.id},"stripe_status"=${session.status},"observed_at"=CURRENT_TIMESTAMP WHERE "id"=${attemptId} AND "status"='INTENDED'`);return count===1
+export async function observeNeutralStripeCheckout(attemptId:string,session:{id:string;status:string|null},executor:Db=db):Promise<boolean>{
+ const count=await executor.$executeRaw(Prisma.sql`UPDATE "ot_neutral_checkout_attempt" SET "status"='SESSION_OBSERVED',"stripe_session_id"=${session.id},"stripe_status"=${session.status},"observed_at"=CURRENT_TIMESTAMP WHERE "id"=${attemptId} AND "status"='INTENDED' AND "stripe_session_id" IS NULL`)
+ if(count===1) return true
+ if(count!==0 || session.status!=="open") return false
+ const prior=await executor.$queryRaw<{id:string}[]>(Prisma.sql`SELECT id FROM ot_neutral_checkout_attempt
+   WHERE id=${attemptId} AND status='SESSION_OBSERVED' AND stripe_session_id=${session.id} AND stripe_status='open'`)
+ return prior.length===1
 }

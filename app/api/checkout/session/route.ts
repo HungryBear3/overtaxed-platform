@@ -596,6 +596,10 @@ export async function POST(req: NextRequest) {
   // Nothing downstream may re-open it. There is no acknowledgment, token,
   // notice override, or persisted snapshot that reaches past this point.
   if (!snapshot.allowCheckout) {
+    if (dated) return NextResponse.json({
+      code: "RECORDS_UNAVAILABLE", window,
+      error: "We couldn’t verify the property records needed for this report. Please try again later or contact support.",
+    }, {status:409})
     return NextResponse.json(
       {
         error: snapshot.status === "closed"
@@ -1213,8 +1217,16 @@ export async function POST(req: NextRequest) {
     const providerIdempotencyKey=`ot:${(order as { contractKey?: string }).contractKey}:${(order as { attempt?: number }).attempt ?? 0}`
     if(snapshot.policyVersion==="ot-neutral-records-report/2026-09-15"){
       const {intendNeutralCheckout,neutralAdmissionSha256}=await import("@/lib/commerce/neutral-checkout-runtime")
-      neutralAttemptId=await intendNeutralCheckout({orderId:order.id,checkoutKey:String(order.checkoutKey??""),idempotencyKey:providerIdempotencyKey,contractSha256:neutralAdmissionSha256(claimedCheckoutContract)})
-      if(!neutralAttemptId)throw new Error("Neutral checkout intent was not persisted")
+      neutralAttemptId=await intendNeutralCheckout({orderId:order.id,checkoutKey:String(order.checkoutKey??""),idempotencyKey:providerIdempotencyKey,contractSha256:neutralAdmissionSha256(claimedCheckoutContract)}).catch(()=>null)
+      if (!neutralAttemptId) {
+        // No provider call in this invocation. Never clear a prior attempt's binding.
+        const released = await prisma.oTOrder.updateMany({
+          where: { ...claimedCheckoutContract, ...lease, status: "CHECKOUT_CREATING" } as any,
+          data: boundExpiry === null ? {status:"CHECKOUT_PENDING",checkoutSessionExpiresAt:null} : {status:"CHECKOUT_FAILED"},
+        })
+        if(released.count!==1) return resolveLostCheckoutClaim(order.id,stripe)
+        return NextResponse.json({code:"CHECKOUT_INTENT_UNAVAILABLE", error:"Checkout could not be confirmed. Try again or contact support."},{status:503})
+      }
     }
     const session = await stripe.checkout.sessions.create({
       mode: "payment",

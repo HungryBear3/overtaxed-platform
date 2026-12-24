@@ -47,6 +47,7 @@ function matchesWhere(row: OrderRow, where: Record<string, unknown>): boolean {
   })
 }
 
+const mockIntent = jest.fn(async ():Promise<string|null> => "synthetic-attempt")
 const mockReserve = jest.fn()
 const mockOfficial = jest.fn(async () => ({ property: {
   pin: "09000000000000", class: "203", year: 2026, pin_num_cards: 1, nbhd: "12",
@@ -59,7 +60,7 @@ jest.mock("@/lib/commerce/neutral-checkout-runtime", () => ({
   }}),
   neutralDeadlineEvidence: () => ({}), neutralAdmissionSha256: () => "a".repeat(64),
   reserveNeutralCheckout: (input:unknown) => mockReserve(input), abandonNeutralCheckout: async () => false,
-  intendNeutralCheckout: async () => "synthetic-attempt", observeNeutralCheckout: async () => true,
+  intendNeutralCheckout: () => mockIntent(), observeNeutralCheckout: async () => true,
 }))
 
 
@@ -528,6 +529,21 @@ describe("POST /api/checkout/session server-authoritative OT contract reuse", ()
       expect(mockOfficial).not.toHaveBeenCalled()
       expect(state.orders.size).toBe(0)
     } finally { process.env=prior }
+  })
+
+  it.each(["source", "intent"])("dated checkout: %s refusal is not a filing-window or provider failure",async failure=>{
+    const prior=process.env
+    process.env={...prior,OT_NEUTRAL_REPORT_CHECKOUT_ENABLED:"true",OT_RECORDS_YEAR_ROUND:"true",OT_NEUTRAL_REPORT_ACTIVE:"1",OT_NEUTRAL_REPORT_PRODUCTION_ENABLED:"true"}
+    mockReserve.mockResolvedValue({ok:true}); armWindow(-1)
+    try {
+      if(failure==="source") mockOfficial.mockResolvedValueOnce({property:{} as never})
+      else mockIntent.mockResolvedValueOnce(null)
+      const id="11111111-1111-4111-8111-111111111111"
+      const response=failure==="source"?await POST(request(id,{recordsOnly:true})):await postT2(id,{recordsOnly:true})
+      expect(await response.json()).toMatchObject({code:failure==="source"?"RECORDS_UNAVAILABLE":"CHECKOUT_INTENT_UNAVAILABLE"})
+      expect(stripeModule.__create).not.toHaveBeenCalled()
+      if(failure==="intent")expect((await postT2(id,{recordsOnly:true})).status).toBe(200)
+    } finally {process.env=prior;mockReserve.mockReset()}
   })
 
   it.each([-1, 1, 20])("dated records only: verified window closes in %i days", async days => {

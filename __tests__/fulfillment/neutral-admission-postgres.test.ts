@@ -6,7 +6,7 @@ import { readFileSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createNeutralTransactionExecutor } from "@/lib/fulfillment-runtime/neutral-db-executor"
-import { reserveNeutralCheckoutOrder } from "@/lib/fulfillment-runtime/neutral-report-repository"
+import { observeNeutralStripeCheckout, reserveNeutralCheckoutOrder } from "@/lib/fulfillment-runtime/neutral-report-repository"
 import { NEUTRAL_REPORT_COMMERCE_POLICY } from "@/lib/commerce/neutral-report-policy"
 
 // Private socket only; no external database URL or hosted roles.
@@ -55,7 +55,21 @@ test("reservation and immutable evidence have one commit boundary",async()=>{
     expect(await reserve({...input,admissionSha256:"f".repeat(64)})).toBe(true)
     expect(await reserve({...input,sourceContentSha256:"f".repeat(64)})).toBe(false)
     expect((await client.query("SELECT admission_sha256,payload FROM ot_admission_capture")).rows).toEqual([{admission_sha256:input.admissionSha256,payload:JSON.stringify(input.capture)}])
+    await client.query("UPDATE ot_neutral_report_reservation SET status='ABANDONED'")
+    const fresh=(await client.query('SELECT clock_timestamp() AS t')).rows[0].t.toISOString()
+    const renewed={...input,officialRetrievedAt:fresh,officialOldestRetrievedAt:fresh,deadlineRetrievedAt:fresh,admissionSha256:'9'.repeat(64),capture:{...input.capture,calendar:{at:fresh,bytes:'W10='}}}
+    expect(await reserve(renewed)).toBe(true)
+    expect((await client.query('SELECT count(*)::int AS n FROM ot_admission_capture')).rows[0].n).toBe(2)
+    Object.assign(input,renewed)
     const reservationId=(await client.query("SELECT id FROM ot_neutral_report_reservation")).rows[0].id
+    await client.query(original.slice(original.indexOf('CREATE TABLE "ot_neutral_checkout_attempt"'),original.indexOf('CREATE INDEX "ot_neutral_checkout_attempt_status"')))
+    await client.query(`INSERT INTO ot_neutral_checkout_attempt(id,reservation_id,order_id,checkout_key,idempotency_key,contract_sha256) VALUES ('attempt',$1,$2,'ck','idempotency',$3)`,[reservationId,orderId,input.admissionSha256])
+    const observe=(id:string)=>observeNeutralStripeCheckout('attempt',{id,status:'open'},db)
+    expect(await observe('cs_one')).toBe(true)
+    const first=(await client.query('SELECT * FROM ot_neutral_checkout_attempt')).rows
+    expect(await observe('cs_one')).toBe(true)
+    expect(await observe('cs_other')).toBe(false)
+    expect((await client.query('SELECT * FROM ot_neutral_checkout_attempt')).rows).toEqual(first)
     const authority={...input,reservationId}
     expect(await readCapture(db,authority)).toBeNull()
     // Synthetic lifecycle setup only, not proof of payment.
