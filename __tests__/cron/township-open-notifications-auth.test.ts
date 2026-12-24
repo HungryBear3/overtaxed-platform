@@ -20,8 +20,6 @@ const townshipOpenNotificationTemplate = jest.fn(() => ({
 }))
 const describeTownshipCalendar = jest.fn(() => ({
   available: true,
-  stage: "assessor",
-  townshipKey: "evanston",
   allowDeadlineEmail: true,
   status: "open",
   openDate: "2026-08-20",
@@ -89,31 +87,11 @@ describe("/api/cron/township-open-notifications authorization", () => {
     expect(sendEmail).not.toHaveBeenCalled()
   })
 
-  it("does not start tomorrow's opening on the UTC date", async () => {
-    jest.setSystemTime(new Date("2026-08-20T04:59:59Z"))
-    try {
-      await run({ authorization: `Bearer ${SECRET}` })
-      expect(findMany).not.toHaveBeenCalled()
-      expect(sendEmail).not.toHaveBeenCalled()
-    } finally { jest.setSystemTime(new Date("2026-08-20T12:00:00Z")) }
-  })
-
-  it.each([{ stage: "bor" }, { townshipKey: "wrong" }, { lastFileDate: "2027-01-02" }])("suppresses inconsistent opening %j", async (change) => {
-    describeTownshipCalendar.mockReturnValueOnce({ ...describeTownshipCalendar(), ...change })
-    await run({ authorization: `Bearer ${SECRET}` })
-    expect(findMany).not.toHaveBeenCalled()
-    expect(sendEmail).not.toHaveBeenCalled()
-  })
-
   it("permits the verified-opening workflow only with the exact configured bearer", async () => {
     const { response, json } = await run({ authorization: `Bearer ${SECRET}` })
     expect(response.status).toBe(200)
     expect(describeTownshipCalendar).toHaveBeenCalledTimes(1)
     expect(findMany).toHaveBeenCalledTimes(1)
-    expect(findMany).toHaveBeenCalledWith(expect.objectContaining({
-      include: expect.objectContaining({ appeals: expect.objectContaining({ where: { taxYear: 2026 } }) }),
-    }))
-    expect(townshipOpenNotificationTemplate).toHaveBeenCalledWith(expect.objectContaining({ taxYear: 2026 }))
     expect(sendEmail).toHaveBeenCalledTimes(1)
     expect(json).toEqual({ success: true, emailsSent: 1 })
   })

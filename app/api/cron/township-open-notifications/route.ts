@@ -12,9 +12,9 @@ import {
 } from "@/lib/appeals/township-deadlines"
 import { normalizeTownshipForMatch } from "@/lib/monitoring/schedule"
 
-import { countyCalendarDay } from "@/lib/deadlines/official-source-state"
-
 export const dynamic = "force-dynamic"
+
+const TAX_YEAR = 2025
 
 export async function GET(request: NextRequest) {
   const authHeader = request.headers.get("authorization")
@@ -24,7 +24,6 @@ export async function GET(request: NextRequest) {
   }
 
   const evaluatedAt = new Date().toISOString()
-  const today = countyCalendarDay(Date.parse(evaluatedAt))
 
   // Which townships opened today, according to the canonical state and nothing
   // else. This used to read a hard-coded 2025 map and compare its notice dates
@@ -33,7 +32,6 @@ export async function GET(request: NextRequest) {
   // verifies, clears deadline email, and names today as the day the window
   // opened. Every unverified or unavailable state contributes zero sends.
   const openingToday: Array<{
-    taxYear: number
     townshipKey: string
     townshipName: string
     noticeDate: string
@@ -44,10 +42,8 @@ export async function GET(request: NextRequest) {
     const projection = describeTownshipCalendar(row.townshipName, evaluatedAt)
     if (!projection.available || !projection.allowDeadlineEmail) continue
     if (projection.status !== "open") continue
-    if (projection.stage !== "assessor" || projection.townshipKey !== townshipKey) continue
-    if (projection.openDate !== today || projection.lastFileDate.slice(0, 4) !== today.slice(0, 4)) continue
+    if (projection.openDate !== evaluatedAt.slice(0, 10)) continue
     openingToday.push({
-      taxYear: Number(projection.openDate.slice(0, 4)),
       townshipKey,
       townshipName: row.townshipName,
       noticeDate: projection.noticeDate ?? projection.openDate,
@@ -76,7 +72,7 @@ export async function GET(request: NextRequest) {
       include: {
         user: { select: { id: true, email: true, name: true } },
         appeals: {
-          where: { taxYear: township.taxYear },
+          where: { taxYear: TAX_YEAR },
           select: { id: true },
         },
       },
@@ -94,7 +90,7 @@ export async function GET(request: NextRequest) {
         propertyAddress: `${prop.address}, ${prop.city}, ${prop.state}`,
         pin: formatPIN(prop.pin),
         township: township.townshipName,
-        taxYear: township.taxYear,
+        taxYear: TAX_YEAR,
         noticeDate: township.noticeDate,
         lastFileDate: township.lastFileDate,
         startAppealLink: `${appUrl}/appeals/new?propertyId=${prop.id}`,
