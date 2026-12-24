@@ -24,6 +24,8 @@ import "../ot-design.css"
 const TERMS_DESCRIPTION =
   "Terms of Service for OverTaxed IL products and services, including fees, delivery, refunds, customer responsibilities, and service limitations."
 
+export const dynamic = "force-dynamic"
+
 export const metadata = {
   title: "Terms of Service",
   description: TERMS_DESCRIPTION,

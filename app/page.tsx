@@ -15,7 +15,7 @@ const siteUrl = process.env.NEXT_PUBLIC_APP_URL || "https://www.overtaxed-il.com
 // with the preparation-service qualifier inline and CC-10 is rendered in the
 // page body by HomePage.
 const HOME_DESCRIPTION =
-  "Free check tells you if your Cook County assessment is out of line with comparable properties. The $69 packet is a preparation service — we prepare it, you file it yourself. OverTaxed IL is not a law firm.";
+  "Compare Cook County assessment records for free when data is available. The optional $69 packet is a preparation service. You review, sign and file it yourself.";
 
 const legacyMetadata: Metadata = {
   // This title is final, not template-wrapped: `title.template` in
