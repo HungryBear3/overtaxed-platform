@@ -254,6 +254,7 @@ test("lease exceeds the serverless budget and authority is revalidated atomicall
 test("success and verified replay complete; transient and ambiguous outcomes use fixed states/codes", async () => {
   const cases = [
     [{ ok: true, receipt: {} }, "COMPLETE", null],
+    [{ok:false,blocker:"NEUTRAL_ADMISSION_UNAVAILABLE"},"RECONCILIATION_REQUIRED","SOURCE_UNAVAILABLE"],
     [
       { ok: false, blocker: "NEUTRAL_DEADLINE_UNAVAILABLE" },
       "RETRY_REQUIRED",

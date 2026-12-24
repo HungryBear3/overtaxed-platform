@@ -47,17 +47,22 @@ function matchesWhere(row: OrderRow, where: Record<string, unknown>): boolean {
   })
 }
 
+const mockIntent = jest.fn(async ():Promise<string|null> => "synthetic-attempt")
 const mockReserve = jest.fn()
+const mockOfficial = jest.fn(async () => ({ property: {
+  pin: "09000000000000", class: "203", year: 2026, pin_num_cards: 1, nbhd: "12",
+  char_bldg_sf: 1200, char_yrblt: 1950, char_type_resd: "1 Story", mailed_tot: 30000,
+} }))
 jest.mock("@/lib/commerce/neutral-checkout-runtime", () => ({
-  loadNeutralCheckoutOfficialProperty: async () => ({ property: { synthetic: true } }),
+  loadNeutralCheckoutOfficialProperty: async () => ({...await mockOfficial(),capture:{
+    binding:{dataEvidenceSha256:"1".repeat(64),deadlineEvidenceSha256:"2".repeat(64),admissionSha256:"3".repeat(64)},
+    payload:{version:1,calendar:{at:"2026-11-06T18:00:00.000Z"},pages:[]},
+  }}),
   neutralDeadlineEvidence: () => ({}), neutralAdmissionSha256: () => "a".repeat(64),
-  reserveNeutralCheckout: () => mockReserve(), abandonNeutralCheckout: async () => false,
-  intendNeutralCheckout: async () => "synthetic-attempt", observeNeutralCheckout: async () => true,
+  reserveNeutralCheckout: async (input:unknown) => ({evidenceExpiresAt:nowMs+86400000,...await mockReserve(input)}), abandonNeutralCheckout: async () => false,
+  intendNeutralCheckout: () => mockIntent(), observeNeutralCheckout: async () => true,
 }))
-jest.mock("@/lib/commerce/neutral-checkout-gate", () => ({
-  ...jest.requireActual("@/lib/commerce/neutral-checkout-gate"),
-  evaluateNeutralCheckout: ({property}: {property: {synthetic?:boolean}}) => ({allowed: property.synthetic === true}),
-}))
+
 
 jest.mock("stripe", () => {
   const create = jest.fn(async (_params: Record<string, unknown>, options?: { idempotencyKey?: string }) => {
@@ -67,10 +72,10 @@ jest.mock("stripe", () => {
       id,
       url,
       status: "open",
-      expires_at: Math.floor((nowMs + 60 * 60 * 1000) / 1000),
+      expires_at: _params.expires_at,
       idempotencyKey: options?.idempotencyKey ?? null,
     })
-    return { id, url }
+    return { id, url, status:"open", expires_at:_params.expires_at }
   })
   const retrievePrice = jest.fn(async (id: string) => ({
     id,
@@ -513,6 +518,149 @@ describe("POST /api/checkout/session server-authoritative OT contract reuse", ()
     // release would find half-formed rows waiting to be reused.
     expect(state.orders.size).toBe(0)
     expect(stripeModule.__create).not.toHaveBeenCalled()
+  })
+
+  it("will not sell a dated report if production is inactive", async () => {
+    const prior=process.env
+    process.env={...prior, OT_NEUTRAL_REPORT_CHECKOUT_ENABLED:"true", OT_RECORDS_YEAR_ROUND:"true", OT_NEUTRAL_REPORT_PRODUCTION_ENABLED:"true", OT_NEUTRAL_REPORT_ACTIVE:"0"}
+    try {
+      const result=await POST(request("11111111-1111-4111-8111-111111111111",{recordsOnly:true}))
+      expect((await result.json()).code).toBe("RECORDS_UNAVAILABLE")
+      expect(mockOfficial).not.toHaveBeenCalled()
+      expect(state.orders.size).toBe(0)
+    } finally { process.env=prior }
+  })
+
+  it.each(["source", "intent"])("dated checkout: %s refusal is not a filing-window or provider failure",async failure=>{
+    const prior=process.env
+    process.env={...prior,OT_NEUTRAL_REPORT_CHECKOUT_ENABLED:"true",OT_RECORDS_YEAR_ROUND:"true",OT_NEUTRAL_REPORT_ACTIVE:"1",OT_NEUTRAL_REPORT_PRODUCTION_ENABLED:"true"}
+    mockReserve.mockResolvedValue({ok:true}); armWindow(-1)
+    try {
+      if(failure==="source") mockOfficial.mockResolvedValueOnce({property:{} as never})
+      else mockIntent.mockResolvedValueOnce(null)
+      const id="11111111-1111-4111-8111-111111111111"
+      const response=failure==="source"?await POST(request(id,{recordsOnly:true})):await postT2(id,{recordsOnly:true})
+      expect(await response.json()).toMatchObject({code:failure==="source"?"RECORDS_UNAVAILABLE":"CHECKOUT_INTENT_UNAVAILABLE"})
+      expect(stripeModule.__create).not.toHaveBeenCalled()
+      if(failure==="intent")expect((await postT2(id,{recordsOnly:true})).status).toBe(200)
+    } finally {process.env=prior;mockReserve.mockReset()}
+  })
+
+  it.each(["20:00", "21:40"])("reserves generation time before UTC records year ends at %s", async clock => {
+    const prior=process.env
+    process.env={...prior,OT_NEUTRAL_REPORT_CHECKOUT_ENABLED:"true",OT_RECORDS_YEAR_ROUND:"true",OT_NEUTRAL_REPORT_ACTIVE:"1",OT_NEUTRAL_REPORT_PRODUCTION_ENABLED:"true"}
+    nowMs=Date.parse(`2026-12-31T${clock}:00Z`)
+    jest.setSystemTime(nowMs)
+    armWindow(-1)
+    mockReserve.mockResolvedValue({ok:true})
+    try {
+      const res=await postT2("11111111-1111-4111-8111-111111111111",{recordsOnly:true})
+      if(clock==="21:40") {
+        expect(res.status).toBe(409)
+        expect(stripeModule.__create).not.toHaveBeenCalled()
+      } else {
+        expect(res.status).toBe(200)
+        expect(stripeModule.__create.mock.calls[0][0].expires_at).toBe(Date.parse("2026-12-31T21:59:59Z")/1000)
+      }
+    } finally {process.env=prior;mockReserve.mockReset()}
+  })
+
+  it("withholds a new records URL when provider expiry differs from the bound expiry",async()=>{
+    const prior=process.env
+    process.env={...prior,OT_NEUTRAL_REPORT_CHECKOUT_ENABLED:"true",OT_RECORDS_YEAR_ROUND:"true",OT_NEUTRAL_REPORT_ACTIVE:"1",OT_NEUTRAL_REPORT_PRODUCTION_ENABLED:"true"}
+    armWindow(-1)
+    mockReserve.mockResolvedValue({ok:true})
+    stripeModule.__create.mockResolvedValueOnce({id:"cs_test_drift",url:"https://checkout.example.invalid",status:"open",expires_at:Math.floor(nowMs/1000)+90000})
+    try {
+      const result=await postT2("11111111-1111-4111-8111-111111111111",{recordsOnly:true})
+      expect(stripeModule.__create).toHaveBeenCalledTimes(1)
+      expect(result.status).toBe(409)
+      expect(await result.json()).not.toHaveProperty("url")
+    } finally {process.env=prior;mockReserve.mockReset()}
+  })
+
+  it.each(["expired", "long", "missing", "valid"])("checks records session authority on reuse: %s",async scenario=>{
+    const prior=process.env
+    process.env={...prior,OT_NEUTRAL_REPORT_CHECKOUT_ENABLED:"true",OT_RECORDS_YEAR_ROUND:"true",OT_NEUTRAL_REPORT_ACTIVE:"1",OT_NEUTRAL_REPORT_PRODUCTION_ENABLED:"true"}
+    armWindow(-1)
+    mockReserve.mockResolvedValue({ok:true})
+    const buy=()=>postT2("11111111-1111-4111-8111-111111111111",{recordsOnly:true})
+    try {
+      expect((await buy()).status).toBe(200)
+      const session=Array.from(state.stripeSessions.values())[0]
+      const expiry=stripeModule.__create.mock.calls[0][0].expires_at
+      session.expires_at=scenario==="expired" ? Math.floor(nowMs/1000) : scenario==="long" ? expiry+1 : scenario==="missing" ? undefined : expiry
+      const replay=await buy()
+      expect(replay.status).toBe(scenario==="valid"?200:409)
+      if(scenario!=="valid")expect(await replay.json()).not.toHaveProperty("url")
+      expect(stripeModule.__create).toHaveBeenCalledTimes(1)
+    } finally {process.env=prior;mockReserve.mockReset()}
+  })
+
+  it.each([60,170])("bounds dated session against winning capture with %i minutes remaining",async minutes=>{
+    const prior=process.env
+    process.env={...prior,OT_NEUTRAL_REPORT_CHECKOUT_ENABLED:"true",OT_RECORDS_YEAR_ROUND:"true",OT_NEUTRAL_REPORT_ACTIVE:"1",OT_NEUTRAL_REPORT_PRODUCTION_ENABLED:"true"}
+    armWindow(-1)
+    mockReserve.mockResolvedValueOnce({ok:true,evidenceExpiresAt:nowMs+minutes*60000})
+    try {
+      const res=await postT2("11111111-1111-4111-8111-111111111111",{recordsOnly:true})
+      if(minutes===60){ expect(res.status).toBe(409);expect(stripeModule.__create).not.toHaveBeenCalled() }
+      else {expect(res.status).toBe(200);expect(stripeModule.__create.mock.calls[0][0].expires_at).toBe(Math.floor(nowMs/1000)+3000)}
+    } finally {process.env=prior;mockReserve.mockReset()}
+  })
+
+  it.each([-1, 1, 20])("dated records only: verified window closes in %i days", async days => {
+    const prior = process.env
+    process.env = { ...prior, OT_NEUTRAL_REPORT_CHECKOUT_ENABLED: "true", OT_RECORDS_YEAR_ROUND: "true", OT_NEUTRAL_REPORT_PRODUCTION_ENABLED: "true", OT_NEUTRAL_REPORT_ACTIVE: "1" }
+    mockPolicy.version = null
+    mockReserve.mockResolvedValue({ ok: true })
+    armWindow(days)
+    const id = "11111111-1111-4111-8111-111111111111"
+    try {
+      const challenge = await POST(request(id, {recordsOnly: true}))
+      const body = await challenge.json()
+      expect(body).toMatchObject({code:"T2_ACKNOWLEDGMENT_REQUIRED", recordsYear:2026, window:{status:days < 0 ? "closed" : "open"}})
+      expect(state.orders.size).toBe(0)
+      expect(stripeModule.__create).not.toHaveBeenCalled()
+      const result = await postT2(id,{recordsOnly:true})
+      expect(result.status).toBe(200)
+      expect(mockReserve).toHaveBeenCalledTimes(1)
+      expect(stripeModule.__create).toHaveBeenCalledTimes(1)
+      expect(mockReserve).toHaveBeenCalledWith(expect.objectContaining({
+        capture:expect.objectContaining({version:1}),admissionSha256:"3".repeat(64),deadlineEvidenceSha256:"2".repeat(64),
+      }))
+      expect(Array.from(state.orders.values())[0].windowStatus).toBe(days < 0 ? "closed" : "open")
+    } finally { process.env = prior; mockReserve.mockReset() }
+  })
+
+  it.each(["open", "unsupported", "closed"])("keeps the selected records product independent of legacy authority: %s", async scenario => {
+    const prior = process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED
+    process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED = "true"
+    mockReserve.mockResolvedValue({ ok: true })
+    if (scenario === "closed") armWindow(-1)
+    if (scenario === "unsupported") mockOfficial.mockResolvedValueOnce({ property: {
+      pin: "09000000000000", class: "299", year: 2026, pin_num_cards: 1, nbhd: "12",
+      char_bldg_sf: 1200, char_yrblt: 1950, char_type_resd: "1 Story", mailed_tot: 30000,
+    } })
+    try {
+      const result = await postT2("11111111-1111-4111-8111-111111111111")
+      if (scenario === "open") {
+        expect(result.status).toBe(200)
+        expect(mockReserve).toHaveBeenCalledTimes(1)
+        expect(Array.from(state.orders.values())[0].eligibilitySnapshot).toMatchObject({policyVersion:"ot-neutral-records-report/2026-09-15"})
+        expect(stripeModule.__create).toHaveBeenCalledTimes(1)
+      } else {
+        expect(result.status).toBe(409)
+        if (scenario === "closed") expect(mockOfficial).not.toHaveBeenCalled()
+        expect(mockReserve).not.toHaveBeenCalled()
+        expect(state.orders.size).toBe(0)
+        expect(stripeModule.__create).not.toHaveBeenCalled()
+      }
+    } finally {
+      mockReserve.mockReset()
+      if (prior === undefined) delete process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED
+      else process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED = prior
+    }
   })
 
   it.each(["refusal", "throw"])("neutral reservation %s before claim leaves a retryable pending order", async failure => {

@@ -185,6 +185,7 @@ const CheckoutInput = z.object({
   checkoutKey: z.string().uuid(),
   propertyPin: z.string().max(32).optional(),
   analysisAcknowledged: z.boolean().optional(),
+  recordsOnly: z.boolean().optional(),
   acknowledgmentToken: z.string().max(3000).optional(),
   reassessmentNoticeDate: z.string().date().optional(),
   reassessmentNoticeAddress: z.string().trim().min(5).max(200).optional(),
@@ -310,7 +311,18 @@ async function findOtOrderByCheckoutKey(checkoutKey: string) {
   return prisma.oTOrder.findUnique({ where: { checkoutKey } as any })
 }
 
-async function resolveLostCheckoutClaim(orderId: string, stripe: Stripe) {
+// Release a neutral payment URL only while its exact persisted expiry is
+// corroborated by the provider and within the winning capture's lifetime.
+function checkoutLink(session: Stripe.Checkout.Session, bound: Date | null, cutoff: number | null) {
+  if (cutoff !== null && (session.status !== "open" || !Number.isSafeInteger(session.expires_at) ||
+      !(bound instanceof Date) || session.expires_at * 1000 !== bound.getTime() ||
+      session.expires_at > cutoff || bound.getTime() <= Date.now())) {
+    return NextResponse.json({code:"CHECKOUT_STATE_UNRESOLVED",error:"We cannot verify this checkout. Contact support."},{status:409})
+  }
+  return NextResponse.json({url:session.url})
+}
+
+async function resolveLostCheckoutClaim(orderId: string, stripe: Stripe, cutoff: number | null) {
   if (typeof prisma.oTOrder.findUnique !== "function") {
     return NextResponse.json(
       { error: "A checkout session is already being created. Refresh in a moment.", code: "CHECKOUT_ALREADY_STARTED" },
@@ -332,7 +344,7 @@ async function resolveLostCheckoutClaim(orderId: string, stripe: Stripe) {
   }
   if (current.status === "CHECKOUT_CREATED" && current.stripeSessionId) {
     const prior = await stripe.checkout.sessions.retrieve(current.stripeSessionId)
-    if (prior?.status === "open" && prior.url) return NextResponse.json({ url: prior.url })
+    if (prior?.status === "open" && prior.url) return checkoutLink(prior, current.checkoutSessionExpiresAt, cutoff)
   }
   return NextResponse.json(
     { error: "A checkout session is already being created. Refresh in a moment.", code: "CHECKOUT_ALREADY_STARTED" },
@@ -402,7 +414,7 @@ async function resolveProperty(address: string, selectedPin?: string) {
  * same-day rule, and the 900-second serving ceiling all apply to *this*
  * request. There is no persisted snapshot standing in for a current check.
  */
-async function snapshotFor(property: Record<string, unknown>, now: Date = new Date()): Promise<CheckoutWindowSnapshot> {
+async function snapshotFor(property: Record<string, unknown>, now: Date = new Date()) {
   const townshipName = String(property.township ?? "").trim()
   const pin = normalizePIN(String(property.pin ?? ""))
   const at = now.toISOString()
@@ -424,12 +436,14 @@ async function snapshotFor(property: Record<string, unknown>, now: Date = new Da
         showDates: false, showStatus: false, showCountdown: false, allowDeadlineCta: false,
         allowReminderSignup: false, allowDeadlineEmail: false, allowCheckout: false, allowStructuredData: false } as const
 
-  return checkoutSnapshotFromProjection({
+  const snapshot = checkoutSnapshotFromProjection({
     pin,
     fallbackTownshipName: townshipName || "Unknown",
     projection,
     policyVersion: signedPolicyVersion(),
   })
+  return { snapshot, windowEligible: projection.allowCheckout,
+    verifiedCalendar: projection.available && projection.eligible && projection.stage === "assessor" && projection.showDates }
 }
 
 function publicWindow(snapshot: CheckoutWindowSnapshot) {
@@ -540,25 +554,39 @@ export async function POST(req: NextRequest) {
   const resolved = await resolveProperty(input.address, input.propertyPin)
   if (resolved.error) return resolved.error
   const property = resolved.property as unknown as Record<string, unknown>
-  let snapshot = await snapshotFor(property)
-  let neutralEvidence: null | { dataEvidenceSha256: string; sourceContentSha256: string; officialRetrievedAt: string; officialOldestRetrievedAt:string; deadlineEvidenceSha256: string; deadlineIdentitySha256: string; deadlineRetrievedAt: string; admissionSha256: string } = null
+  const current = await snapshotFor(property)
+  let snapshot = current.snapshot
+  const recordsMode = input.tier === "T2" && process.env[NEUTRAL_CHECKOUT_FLAG] === "true"
+  const dated = recordsMode && process.env.OT_RECORDS_YEAR_ROUND === "true"
+  if ((input.recordsOnly === true && !recordsMode) || (dated && (input.recordsOnly !== true ||
+      process.env.OT_NEUTRAL_REPORT_PRODUCTION_ENABLED !== "true" || process.env.OT_NEUTRAL_REPORT_ACTIVE !== "1" || !current.verifiedCalendar))) {
+    return NextResponse.json({ code: "RECORDS_UNAVAILABLE", error: "We cannot confirm this report right now. Refresh checkout and try again. You have not been charged." }, {status: 409})
+  }
+  let neutralEvidence: null | { capture: import("@/lib/commerce/neutral-checkout-runtime").NeutralCheckoutOfficialEvidence["capture"]["payload"]; dataEvidenceSha256: string; sourceContentSha256: string; officialRetrievedAt: string; officialOldestRetrievedAt:string; deadlineEvidenceSha256: string; deadlineIdentitySha256: string; deadlineRetrievedAt: string; admissionSha256: string } = null
   // Default-off alternative commerce authority. This does not sign or reuse the
   // strict merits policy: it admits only the owner-approved neutral records
   // report after independently proving property shape, current-year source
   // completeness, and the official Assessor window.
-  if (!snapshot.allowCheckout && input.tier === "T2") {
+  if (recordsMode) {
+    // Never substitute the legacy packet for the selected records product.
+    snapshot = { ...snapshot, allowCheckout: false, policyVersion: null }
     let neutralProperty: Record<string, unknown> = {}
-    if (process.env[NEUTRAL_CHECKOUT_FLAG] === "true") {
-      const { loadNeutralCheckoutOfficialProperty, neutralDeadlineEvidence, neutralAdmissionSha256 } = await import("@/lib/commerce/neutral-checkout-runtime")
-      const official = await loadNeutralCheckoutOfficialProperty(snapshot.pin)
+    if (current.windowEligible || dated) {
+      const { loadNeutralCheckoutOfficialProperty, neutralDeadlineEvidence } = await import("@/lib/commerce/neutral-checkout-runtime")
+      const official = await loadNeutralCheckoutOfficialProperty(snapshot.pin,snapshot)
       const deadline = neutralDeadlineEvidence(snapshot)
-      if (official && deadline) {
+      if (official?.capture && deadline) {
         neutralProperty = official.property
-        neutralEvidence = { dataEvidenceSha256: official.dataEvidenceSha256, sourceContentSha256: official.sourceContentSha256, officialRetrievedAt: official.officialRetrievedAt, officialOldestRetrievedAt:official.officialOldestRetrievedAt, deadlineEvidenceSha256: deadline.sha256, deadlineIdentitySha256: deadline.identitySha256, deadlineRetrievedAt: deadline.retrievedAt, admissionSha256: neutralAdmissionSha256({ pin: snapshot.pin, policy: "ot-neutral-records-report/2026-09-15", data: official.dataEvidenceSha256, deadline: deadline.sha256 }) }
+        neutralEvidence = {
+          ...official.capture.binding, capture: official.capture.payload,
+          sourceContentSha256: official.sourceContentSha256, officialRetrievedAt: official.officialRetrievedAt,
+          officialOldestRetrievedAt: official.officialOldestRetrievedAt, deadlineIdentitySha256: deadline.identitySha256,
+          deadlineRetrievedAt: official.capture.payload.calendar.at,
+        }
       }
     }
-    const neutral = evaluateNeutralCheckout({ property: neutralProperty, snapshot })
-    if (neutral.allowed) snapshot = authorizeNeutralSnapshot(snapshot)
+    const neutral = evaluateNeutralCheckout({ property: neutralProperty, snapshot, verifiedRecordsWindow: dated })
+    if ((current.windowEligible || dated) && neutralEvidence && neutral.allowed) snapshot = authorizeNeutralSnapshot(snapshot)
   }
   const window = publicWindow(snapshot)
   const resolvedPropertyAddress = String(property.address ?? input.address).slice(0, 200)
@@ -573,16 +601,16 @@ export async function POST(req: NextRequest) {
   // The single payment gate, before any order row is written and before the
   // provider is asked for a Price.
   //
-  // `allowCheckout` is true only when the canonical state verified a fresh,
-  // open Assessor window for a township established by the county's own
-  // property record AND a signed eligibility policy is in force. OD-2 and OD-3
-  // are unsigned, so this closes today and will keep closing until an owner
-  // decision lands in the signed-policy registry. That is the intended state:
-  // paid eligibility must not be reachable by default.
+  // Both products need an eligible official window. The selected product
+  // additionally requires its own records admission or signed legacy policy.
   //
   // Nothing downstream may re-open it. There is no acknowledgment, token,
   // notice override, or persisted snapshot that reaches past this point.
   if (!snapshot.allowCheckout) {
+    if (dated) return NextResponse.json({
+      code: "RECORDS_UNAVAILABLE", window,
+      error: "We couldn’t verify the property records needed for this report. Please try again later or contact support.",
+    }, {status:409})
     return NextResponse.json(
       {
         error: snapshot.status === "closed"
@@ -613,7 +641,7 @@ export async function POST(req: NextRequest) {
     closeDate: snapshot.closeDate,
     now: new Date(),
   })
-  if (!businessDayCutoff.allowed) {
+  if (!dated && !businessDayCutoff.allowed) {
     return NextResponse.json(
       {
         error:
@@ -786,7 +814,8 @@ export async function POST(req: NextRequest) {
     )
     if (!validAcknowledgment) {
       return NextResponse.json({
-        error: "Confirm that OverTaxed IL prepares the packet and that you review, sign, and file it yourself.",
+        ...(dated ? { recordsYear: 2026 } : {}),
+        error: recordsMode ? "Confirm you are buying records only. No appeal will be filed." : "Confirm that OverTaxed IL prepares the packet and that you review, sign, and file it yourself.",
         code: "T2_ACKNOWLEDGMENT_REQUIRED",
         window,
         acknowledgmentToken: issueAnalysisAcknowledgmentToken(input.checkoutKey, snapshot),
@@ -840,6 +869,7 @@ export async function POST(req: NextRequest) {
 
   let orderId: string | null = null
   let claimedCheckoutContract: Record<string, unknown> | null = null
+  let evidenceCutoff: number | null = null
   let neutralAttemptId: string | null = null
   /** The attempt this request claimed, so a late failure cannot touch a newer one. */
   let claimedLease: { attempt: number; updatedAt: Date; checkoutSessionExpiresAt: Date } | null = null
@@ -1002,8 +1032,13 @@ export async function POST(req: NextRequest) {
       if (!neutralEvidence) return NextResponse.json({ error: "Checkout is temporarily unavailable.", code: "NEUTRAL_EVIDENCE_UNAVAILABLE" }, { status: 503 })
       try {
         const { reserveNeutralCheckout } = await import("@/lib/commerce/neutral-checkout-runtime")
-        const reserved = await reserveNeutralCheckout({ orderId: order.id, propertyPin: snapshot.pin, ...neutralEvidence })
-        if (!reserved.ok) {
+        const reserved = await reserveNeutralCheckout({ ...neutralEvidence, orderId: order.id, propertyPin: snapshot.pin, propertyAddress: resolvedPropertyAddress })
+        if (reserved.ok && "evidenceExpiresAt" in reserved && Number.isSafeInteger(reserved.evidenceExpiresAt)) {
+          // Hold two hours for generation after the latest permitted payment.
+          // Report generation accepts 2026 UTC only, even for a fresh capture.
+          evidenceCutoff = Math.min(Math.floor(Number(reserved.evidenceExpiresAt)/1000),
+            Date.parse("2026-12-31T23:59:59Z") / 1000) - 7200
+        } else {
           // No provider claim here. Preserve the pending or concurrently advanced row and any reservation for reconciliation.
           return NextResponse.json({ error: "Checkout is temporarily unavailable.", code: "NEUTRAL_RESERVATION_UNAVAILABLE" }, { status: 503 })
         }
@@ -1082,7 +1117,7 @@ export async function POST(req: NextRequest) {
     }
     if (order.status === "CHECKOUT_CREATED" && order.stripeSessionId) {
       const prior = await stripe.checkout.sessions.retrieve(order.stripeSessionId)
-      if (prior?.status === "open" && prior.url) return NextResponse.json({ url: prior.url })
+      if (prior?.status === "open" && prior.url) return checkoutLink(prior, order.checkoutSessionExpiresAt, evidenceCutoff)
       if ((prior as { status?: string | null })?.status === "expired" || (prior as { status?: string | null })?.status === "canceled") {
         const advanced = await prisma.oTOrder.updateMany({
           where: { id: order.id, contractKey: (order as { contractKey?: string }).contractKey, attempt: (order as { attempt?: number }).attempt ?? 0, stripeSessionId: order.stripeSessionId, status: "CHECKOUT_CREATED" } as any,
@@ -1118,12 +1153,15 @@ export async function POST(req: NextRequest) {
     // `stripeSessionExpiry` so it has unit coverage; behind a three-business-day
     // floor it is no longer reachable on the T2 path, and it is retained as
     // defence in depth rather than deleted.
+    const checkoutNow=Date.now()
+    const remaining=evidenceCutoff===null ? STRIPE_MAX_CHECKOUT_SECONDS : evidenceCutoff-Math.floor(checkoutNow/1000)
+    if (remaining < STRIPE_MIN_CHECKOUT_SECONDS+60) return NextResponse.json({code:"RECORDS_UNAVAILABLE",error:"These records are too old for a new checkout. Contact support."},{status:409})
     const sessionExpiry = stripeSessionExpiry({
       closeDate: snapshot.closeDate,
-      now: Date.now(),
-      maxSeconds: STRIPE_MAX_CHECKOUT_SECONDS,
+      now: checkoutNow,
+      maxSeconds: Math.min(remaining,STRIPE_MAX_CHECKOUT_SECONDS),
       minSeconds: STRIPE_MIN_CHECKOUT_SECONDS,
-      unboundedByWindow: Boolean(approvedNoticeOrder),
+      unboundedByWindow: dated || Boolean(approvedNoticeOrder),
     })
     if (!sessionExpiry.viable) {
       return NextResponse.json(
@@ -1191,7 +1229,7 @@ export async function POST(req: NextRequest) {
       data: { status: "CHECKOUT_CREATING", updatedAt: lease.updatedAt, checkoutSessionExpiresAt: lease.checkoutSessionExpiresAt } as any,
     })
     if (claimed.count !== 1) {
-      return resolveLostCheckoutClaim(order.id, stripe)
+      return resolveLostCheckoutClaim(order.id, stripe, evidenceCutoff)
     }
 
     const baseUrl = process.env.NEXTAUTH_URL || "https://www.overtaxed-il.com"
@@ -1199,8 +1237,16 @@ export async function POST(req: NextRequest) {
     const providerIdempotencyKey=`ot:${(order as { contractKey?: string }).contractKey}:${(order as { attempt?: number }).attempt ?? 0}`
     if(snapshot.policyVersion==="ot-neutral-records-report/2026-09-15"){
       const {intendNeutralCheckout,neutralAdmissionSha256}=await import("@/lib/commerce/neutral-checkout-runtime")
-      neutralAttemptId=await intendNeutralCheckout({orderId:order.id,checkoutKey:String(order.checkoutKey??""),idempotencyKey:providerIdempotencyKey,contractSha256:neutralAdmissionSha256(claimedCheckoutContract)})
-      if(!neutralAttemptId)throw new Error("Neutral checkout intent was not persisted")
+      neutralAttemptId=await intendNeutralCheckout({orderId:order.id,checkoutKey:String(order.checkoutKey??""),idempotencyKey:providerIdempotencyKey,contractSha256:neutralAdmissionSha256(claimedCheckoutContract)}).catch(()=>null)
+      if (!neutralAttemptId) {
+        // No provider call in this invocation. Never clear a prior attempt's binding.
+        const released = await prisma.oTOrder.updateMany({
+          where: { ...claimedCheckoutContract, ...lease, status: "CHECKOUT_CREATING" } as any,
+          data: boundExpiry === null ? {status:"CHECKOUT_PENDING",checkoutSessionExpiresAt:null} : {status:"CHECKOUT_FAILED"},
+        })
+        if(released.count!==1) return resolveLostCheckoutClaim(order.id,stripe,evidenceCutoff)
+        return NextResponse.json({code:"CHECKOUT_INTENT_UNAVAILABLE", error:"Checkout could not be confirmed. Try again or contact support."},{status:503})
+      }
     }
     const session = await stripe.checkout.sessions.create({
       mode: "payment",
@@ -1238,7 +1284,7 @@ export async function POST(req: NextRequest) {
       } as any,
     })
     if (finalized.count !== 1) throw new Error("Checkout contract changed before provider finalization")
-    return NextResponse.json({ url: session.url })
+    return checkoutLink(session, lease.checkoutSessionExpiresAt, evidenceCutoff)
   } catch (error) {
     console.error("[checkout/session] checkout creation failed", error)
     if (orderId && claimedCheckoutContract && claimedLease) {

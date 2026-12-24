@@ -102,6 +102,10 @@ type FinalState = {
 };
 
 const ambiguous: Readonly<Record<string, FinalState>> = {
+  NEUTRAL_ADMISSION_UNAVAILABLE: {
+    status: "RECONCILIATION_REQUIRED",
+    reasonCode: "SOURCE_UNAVAILABLE",
+  },
   NEUTRAL_STAGE_UNKNOWN: {
     status: "RECONCILIATION_REQUIRED",
     reasonCode: "STAGE_OUTCOME_AMBIGUOUS",

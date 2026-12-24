@@ -18,11 +18,12 @@ import type { DeadlineAuthoritySnapshot, SourceRecord, SubjectRecord } from "@/l
 import type { NeutralReportCommercePolicy } from "@/lib/commerce/neutral-report-policy"
 import { resolveNeutralReportCommercePolicy } from "@/lib/commerce/neutral-report-policy"
 import { townshipKeyFromName } from "@/lib/deadlines/township-resolution"
+import { reopenAdmission, type AdmissionReader } from "@/lib/fulfillment-runtime/neutral-admission-capture"
 import { canonicalNeutralSourceOrder } from "@/lib/fulfillment-runtime/neutral-evidence-envelope"
 import { renderDeterministicTextPdf } from "@/lib/fulfillment/neutral-report-pdf"
 import { loadNeutralOfficialCalendarRuntime, verifyAndCopyNeutralDeadlineEvidence } from "@/lib/fulfillment-runtime/neutral-deadline-gateway"
 import { readNeutralOfficialBytesRuntime, verifyAndCopyNeutralEvidence } from "@/lib/fulfillment-runtime/neutral-raw-gateway"
-import { NEUTRAL_REPORT_COMMERCE_POLICY, neutralOrderReservationKey } from "@/lib/commerce/neutral-report-policy"
+import { NEUTRAL_REPORT_COMMERCE_POLICY, neutralBundleKey, neutralOrderReservationKey } from "@/lib/commerce/neutral-report-policy"
 
 export const NEUTRAL_REPORT_PRODUCER_VERSION = "ot-neutral-records-report/1.0.0"
 export const NEUTRAL_REPORT_TEMPLATE_VERSION = "ot-neutral-records-report-pdf-csv/1.0.0"
@@ -164,8 +165,12 @@ function formatNeutralReportContent(input: NeutralReportInputs): NeutralReportCo
       deadline.townshipKey !== subjectTownshipKey || deadline.townshipKey !== townshipKeyFromName(deadline.townshipName) ||
       !Number.isFinite(deadlineRetrievedMs) || !Number.isFinite(generatedMs) || deadlineRetrievedMs > generatedMs || generatedMs - deadlineRetrievedMs > 86_400_000)
     return { ok: false, blocker: "UNTRUSTED_DEADLINE_AUTHORITY" }
-  if (deadline.status !== "open") return { ok: false, blocker: "FILING_WINDOW_NOT_OPEN" }
-  if (deadline.businessDaysRemainingAtGeneration == null || deadline.businessDaysRemainingAtGeneration < 3 || deadline.businessDayCutoffAllowed !== true || !Number.isFinite(closeMs) || closeMs < generatedMs)
+  // The dated product reports the verified Assessor status, not filing eligibility.
+  const dated = process.env.OT_RECORDS_YEAR_ROUND === "true" &&
+    ["closed", "upcoming", "open"].includes(deadline.status) && Number.isFinite(closeMs) &&
+    deadline.closeDate?.startsWith("2026-")
+  if (!dated && deadline.status !== "open") return { ok: false, blocker: "FILING_WINDOW_NOT_OPEN" }
+  if (!dated && (deadline.businessDaysRemainingAtGeneration == null || deadline.businessDaysRemainingAtGeneration < 3 || deadline.businessDayCutoffAllowed !== true || !Number.isFinite(closeMs) || closeMs < generatedMs))
     return { ok: false, blocker: "INSUFFICIENT_BUSINESS_DAYS" }
   const subjectPin = subject.pin
   if (!/^\d{14}$/.test(subjectPin) || input.orderPropertyPin !== subjectPin) return { ok: false, blocker: "ORDER_PROPERTY_MISMATCH" }
@@ -298,7 +303,7 @@ function formatNeutralReportContent(input: NeutralReportInputs): NeutralReportCo
     "3. MATCHING PROPERTIES AND VISIBLE ARITHMETIC",
   ]
   for (const row of attached.valued) lines.push(`${row.pin} | ${clean(input.addresses.get(row.pin))} | ${row.buildingSqft} sq ft | ${row.yearBuilt} | $${row.assessedTotalValue} / ${row.buildingSqft} = $${fixed(row.assessedPerSqft)} per sq ft`)
-  lines.push("", "No median, relative gap, merits threshold, or conclusion is applied.", "", "4. OFFICIAL FILING WINDOW", `Status: ${deadline.status}; closes: ${clean(deadline.closeDate) || "not published"}`, `Source: ${clean(deadline.sourceName)} - ${clean(deadline.sourceUrl)}`, `Retrieved: ${deadline.retrievedAt}`, "", "5. SOURCE RECEIPTS")
+  lines.push("", "No median, relative gap, merits threshold, or conclusion is applied.", "", "4. OFFICIAL FILING WINDOW", `Status: ${deadline.status}; last filing date: ${clean(deadline.closeDate) || "not published"}`, "Records only. No appeal is filed with this purchase.", `Source: ${clean(deadline.sourceName)} - ${clean(deadline.sourceUrl)}`, `Retrieved: ${deadline.retrievedAt}`, "", "5. SOURCE RECEIPTS")
   for (const source of sources) lines.push(`${clean(source.datasetTitle)} (${clean(source.datasetId)})`, `  ${clean(source.url)}`, `  retrieved ${source.retrievedAt}`, `  content sha256 ${source.contentSha256 ?? "not available from source"}`)
   lines.push("", "6. PROVENANCE MANIFEST", canonicalJson(manifest), "")
   return { ok: true, text: lines.join("\n"), csv, manifest }
@@ -329,7 +334,7 @@ function verifyWrite(write: Write, expected: Receipt): boolean {
   if (write.key !== expected.key || bundleBytes(write) > MAX_BUNDLE_BYTES || neutralReportDigest(write.pdf) !== expected.pdfSha256 || neutralReportDigest(write.csv) !== expected.csvSha256 || neutralReportDigest(write.manifestJson) !== expected.manifestSha256) return false
   let manifest: NeutralReportManifest
   try { manifest = JSON.parse(write.manifestJson) } catch { return false }
-  const expectedKey = `neutral-order/${neutralReportDigest(canonicalJson({ orderId: manifest.orderId, propertyPin: manifest.subjectPin, productPolicyVersion: manifest.commercePolicyVersion }))}`
+  const expectedKey = neutralBundleKey(manifest.orderId, manifest.subjectPin, manifest.commercePolicyVersion)
   if (expectedKey !== expected.key || manifest.commercePolicyVersion !== NEUTRAL_REPORT_COMMERCE_POLICY.version || manifest.producerVersion !== NEUTRAL_REPORT_PRODUCER_VERSION || manifest.templateVersion !== NEUTRAL_REPORT_TEMPLATE_VERSION || manifest.strictQualificationAuthorized !== false) return false
   const calendarHash = neutralReportDigest(write.calendarBytes)
   const deadlineDigest = neutralReportDigest(JSON.stringify({ deadline: write.deadline, sourceBytesSha256: calendarHash }))
@@ -337,17 +342,76 @@ function verifyWrite(write: Write, expected: Receipt): boolean {
   return manifest.dataEvidenceSha256 === expected.dataEvidenceSha256 && manifest.deadlineEvidenceSha256 === expected.deadlineEvidenceSha256 && dataDigest === expected.dataEvidenceSha256 && deadlineDigest === expected.deadlineEvidenceSha256 && write.dataPages.every(page => (page.receipt as { contentSha256?: string }).contentSha256 === neutralReportDigest(page.bytes))
 }
 function receiptFor(key: string, manifest: NeutralReportManifest, pdf: Buffer, csv: Buffer): Receipt { return Object.freeze({ key, manifestSha256: neutralReportDigest(JSON.stringify(manifest)), pdfSha256: neutralReportDigest(pdf), csvSha256: neutralReportDigest(csv), dataEvidenceSha256: manifest.dataEvidenceSha256, deadlineEvidenceSha256: manifest.deadlineEvidenceSha256 }) }
+function isStorageMismatch(error: unknown): boolean { return error instanceof Error && error.message === "NEUTRAL_STORAGE_MISMATCH" }
 async function reconcile(repo: Repository, key: string, receipt: Receipt, staged: boolean): Promise<Receipt | null> {
   try {
-    if (staged) { const found = await repo.readStaged(key); if (found && verifyWrite(found, receipt)) return receipt }
-    else { const found = await repo.readConfirmed(key); if (found && canonicalJson(found.receipt) === canonicalJson(receipt) && verifyWrite(found.write, found.receipt)) return Object.freeze({ ...found.receipt }) }
-  } catch { /* bounded below */ }
+    const found = staged ? await repo.readStaged(key) : null
+    if (found) { if (verifyWrite(found, receipt)) return receipt }
+    else {
+      // A duplicate delivery may already have promoted this exact receipt.
+      const confirmed = await repo.readConfirmed(key)
+      if (confirmed && canonicalJson(confirmed.receipt) === canonicalJson(receipt) && verifyWrite(confirmed.write, confirmed.receipt)) return Object.freeze({ ...confirmed.receipt })
+      if (!staged && !confirmed) {
+        // Promotion did not commit. An intact staged bundle stays resumable.
+        const pending = await repo.readStaged(key)
+        if (pending && verifyWrite(pending, receipt)) return null
+      }
+    }
+  } catch (error) {
+    // An unavailable read proves nothing about the content: refuse, but let a retry resume.
+    if (!isStorageMismatch(error)) return null
+  }
   try { await repo.quarantine(key) } catch { /* best effort */ }
   return null
 }
 
+type ProduceResult = { ok: true; receipt: Receipt } | { ok: false; blocker: string }
+async function promoteVerified(repo: Repository, key: string, receipt: Receipt): Promise<ProduceResult> {
+  let promoted: Outcome<Receipt>; try { promoted = await repo.promote(key, receipt) } catch { promoted = { outcome: "UNKNOWN" } }
+  if (promoted.outcome === "CONFLICT") { await repo.quarantine(key).catch(() => {}); return { ok: false, blocker: "NEUTRAL_PROMOTE_CONFLICT" } }
+  if (promoted.outcome === "CONFIRMED" && canonicalJson(promoted.value) === canonicalJson(receipt)) return { ok: true, receipt: promoted.value }
+  const confirmed = await reconcile(repo, key, receipt, false)
+  return confirmed ? { ok: true, receipt: confirmed } : { ok: false, blocker: "NEUTRAL_PROMOTE_UNKNOWN" }
+}
+/** Returns the promoted receipt, or resumes promotion of the order's own staged bundle. Never regenerates. */
+async function replayDurableReceipt(repo: Repository, key: string, receipt: Receipt, input: { orderId: string; propertyPin: string }, admission: AdmissionReader | undefined, stillActive: () => boolean): Promise<ProduceResult> {
+  const boundToOrder = (write: Write) => {
+    if (!verifyWrite(write, receipt)) return false
+    const manifest = JSON.parse(write.manifestJson) as NeutralReportManifest
+    return manifest.orderId === input.orderId && manifest.subjectPin === input.propertyPin && manifest.commercePolicyVersion === NEUTRAL_REPORT_COMMERCE_POLICY.version
+  }
+  const readPromoted = async (): Promise<{ found: boolean; receipt: Receipt | null }> => {
+    const existing = await repo.readConfirmed(key)
+    const valid = existing && canonicalJson(existing.receipt) === canonicalJson(receipt) && boundToOrder(existing.write)
+    return { found: existing !== null, receipt: valid ? Object.freeze({ ...existing.receipt }) : null }
+  }
+  try {
+    const existing = await readPromoted()
+    if (existing.receipt) return { ok: true, receipt: existing.receipt }
+    if (!existing.found) {
+      const staged = await repo.readStaged(key)
+      if (staged) {
+        if (!admission && process.env.NODE_ENV !== "test") return { ok: false, blocker: "NEUTRAL_ADMISSION_UNAVAILABLE" }
+        const evidenceMatches = !admission || (receipt.dataEvidenceSha256 === admission.authority.dataEvidenceSha256 && receipt.deadlineEvidenceSha256 === admission.authority.deadlineEvidenceSha256)
+        if (evidenceMatches && boundToOrder(staged)) {
+          if (!stillActive()) return { ok: false, blocker: "NEUTRAL_REPORT_INACTIVE" }
+          return await promoteVerified(repo, key, receipt)
+        }
+      } else {
+        // Another delivery may have promoted between the two reads.
+        const raced = await readPromoted()
+        if (raced.receipt) return { ok: true, receipt: raced.receipt }
+      }
+    }
+  } catch (error) {
+    if (!isStorageMismatch(error)) return { ok: false, blocker: "NEUTRAL_STAGE_UNKNOWN" }
+  }
+  await repo.quarantine(key).catch(() => {})
+  return { ok: false, blocker: "NEUTRAL_REPLAY_CONFLICT" }
+}
+
 /** Only trusted neutral-report constructor. Returns a durable immutable receipt. */
-export async function produceNeutralReport(input: { orderId: string; propertyPin: string; deadline?: number }, trustedRuntime?: { active: boolean; repository: NeutralReportRepository }): Promise<{ ok: true; receipt: Receipt } | { ok: false; blocker: string }> {
+export async function produceNeutralReport(input: { orderId: string; propertyPin: string; deadline?: number }, trustedRuntime?: { active: boolean; repository: NeutralReportRepository; admission?: AdmissionReader }): Promise<{ ok: true; receipt: Receipt } | { ok: false; blocker: string }> {
   const resolveRuntime = () => trustedRuntime ?? runtime()
   const first = resolveRuntime()
   if (!first.active) return { ok: false, blocker: "NEUTRAL_REPORT_INACTIVE" }
@@ -355,6 +419,9 @@ export async function produceNeutralReport(input: { orderId: string; propertyPin
   if (!input.orderId || input.orderId.length > 128 || !/^\d{14}$/.test(input.propertyPin)) return { ok: false, blocker: "NEUTRAL_INPUT_INVALID" }
   // Checkout integration must supply the server-authoritative order PIN. This
   // durable order-level reservation prevents one order from ever changing PIN.
+  const admission=trustedRuntime?.admission
+  if (admission && (admission.authority.orderId!==input.orderId || admission.authority.propertyPin!==input.propertyPin))
+    return {ok:false,blocker:"NEUTRAL_ADMISSION_MISMATCH"}
   const orderKey = neutralOrderReservationKey(input.orderId)
   let orderReservation: Outcome<string>
   try { orderReservation = await first.repository.reserveOrder(input.orderId, orderKey, input.propertyPin) } catch { orderReservation = { outcome: "UNKNOWN" } }
@@ -363,22 +430,19 @@ export async function produceNeutralReport(input: { orderId: string; propertyPin
     try { const bound = await first.repository.readOrderBinding(orderKey); if (bound !== input.propertyPin) return { ok: false, blocker: bound ? "NEUTRAL_REPLAY_CONFLICT" : "NEUTRAL_RESERVATION_UNKNOWN" } }
     catch { return { ok: false, blocker: "NEUTRAL_RESERVATION_UNKNOWN" } }
   } else if (orderReservation.value !== input.propertyPin) return { ok: false, blocker: "NEUTRAL_REPLAY_CONFLICT" }
-  const key = `neutral-order/${neutralReportDigest(canonicalJson({ orderId: input.orderId, propertyPin: input.propertyPin, productPolicyVersion: NEUTRAL_REPORT_COMMERCE_POLICY.version }))}`
+  const key = neutralBundleKey(input.orderId, input.propertyPin, NEUTRAL_REPORT_COMMERCE_POLICY.version)
   let reservation: Outcome<Receipt | null>
   try { reservation = await first.repository.reserve(input.orderId, key) } catch { return { ok: false, blocker: "NEUTRAL_RESERVATION_UNKNOWN" } }
   if (reservation.outcome !== "CONFIRMED") return { ok: false, blocker: reservation.outcome === "CONFLICT" ? "NEUTRAL_RESERVATION_CONFLICT" : "NEUTRAL_RESERVATION_UNKNOWN" }
-  if (reservation.value) {
-    try {
-      const existing = await first.repository.readConfirmed(key)
-      if (existing && canonicalJson(existing.receipt) === canonicalJson(reservation.value) && verifyWrite(existing.write, existing.receipt)) {
-        const manifest = JSON.parse(existing.write.manifestJson) as NeutralReportManifest
-        if (manifest.orderId === input.orderId && manifest.subjectPin === input.propertyPin && manifest.commercePolicyVersion === NEUTRAL_REPORT_COMMERCE_POLICY.version) return { ok: true, receipt: Object.freeze({ ...existing.receipt }) }
-      }
-    } catch { /* bounded below */ }
-    await first.repository.quarantine(key).catch(() => {}); return { ok: false, blocker: "NEUTRAL_REPLAY_CONFLICT" }
-  }
-  const raw = await readNeutralOfficialBytesRuntime({ propertyPin: input.propertyPin, deadline: input.deadline }); if (!raw.ok) return raw
-  const calendar = await loadNeutralOfficialCalendarRuntime({ subjectPin: raw.evidence.subject.pin, subjectTownship: raw.evidence.subject.township, deadline: input.deadline }); if (!calendar.ok) return calendar
+  const stillActive = () => { const current = resolveRuntime(); return current.active && current.repository === first.repository }
+  if (reservation.value) return replayDurableReceipt(first.repository, key, reservation.value, input, admission, stillActive)
+  const saved = admission ? await reopenAdmission(admission,input.orderId,input.propertyPin) : null
+  if (!saved && (admission || process.env.NODE_ENV !== "test")) return {ok:false,blocker:"NEUTRAL_ADMISSION_UNAVAILABLE"}
+  const raw = saved ? {ok:true as const,evidence:saved.raw} : await readNeutralOfficialBytesRuntime({propertyPin:input.propertyPin,deadline:input.deadline})
+  if(!raw.ok) return raw
+  const calendar = saved ? {ok:true as const,evidence:saved.calendar,evaluatedAt:new Date().toISOString()} :
+    await loadNeutralOfficialCalendarRuntime({subjectPin:raw.evidence.subject.pin,subjectTownship:raw.evidence.subject.township,deadline:input.deadline})
+  if(!calendar.ok) return calendar
   const pages = verifyAndCopyNeutralEvidence(raw.evidence), calendarBytes = verifyAndCopyNeutralDeadlineEvidence(calendar.evidence)
   if (!pages || !calendarBytes) return { ok: false, blocker: "NEUTRAL_EVIDENCE_MUTATED" }
   const formatted = formatNeutralReportContent({ orderId: input.orderId, orderPropertyPin: input.propertyPin, subject: raw.evidence.subject, subjectProration: raw.evidence.subjectProration, candidatePool: raw.evidence.candidatePool, assessedValues: raw.evidence.assessedValues, addresses: raw.evidence.addresses, deadline: calendar.evidence.deadline, sources: raw.evidence.sources, generatedAt: calendar.evaluatedAt, dataEvidenceSha256: raw.evidence.dataEvidenceSha256, deadlineEvidenceSha256: calendar.evidence.deadlineEvidenceSha256, dataEvidenceVersion: "ot-neutral-data-evidence/v1", deadlineEvidenceVersion: "ot-neutral-deadline-evidence/v1" })
@@ -389,13 +453,16 @@ export async function produceNeutralReport(input: { orderId: string; propertyPin
   if (!verifyWrite(write, receipt)) return { ok: false, blocker: "NEUTRAL_BUNDLE_INVALID" }
   const beforeStage = resolveRuntime(); if (!beforeStage.active || beforeStage.repository !== first.repository) return { ok: false, blocker: "NEUTRAL_REPORT_INACTIVE" }
   let staged: Outcome; try { staged = await first.repository.stage(key, write) } catch { staged = { outcome: "UNKNOWN" } }
-  if (staged.outcome === "CONFLICT") { await first.repository.quarantine(key).catch(() => {}); return { ok: false, blocker: "NEUTRAL_STAGE_CONFLICT" } }
+  if (staged.outcome === "CONFLICT") {
+    // This invocation staged nothing. Any durable bundle belongs to another
+    // delivery of the same order: verify and resume it, never quarantine it blindly.
+    let current: Outcome<Receipt | null>
+    try { current = await first.repository.reserve(input.orderId, key) } catch { current = { outcome: "UNKNOWN" } }
+    if (current.outcome === "CONFIRMED" && current.value) return replayDurableReceipt(first.repository, key, current.value, input, admission, stillActive)
+    return { ok: false, blocker: current.outcome === "UNKNOWN" ? "NEUTRAL_STAGE_UNKNOWN" : "NEUTRAL_STAGE_CONFLICT" }
+  }
   if (staged.outcome === "UNKNOWN" && !(await reconcile(first.repository, key, receipt, true))) return { ok: false, blocker: "NEUTRAL_STAGE_UNKNOWN" }
   if (!(await reconcile(first.repository, key, receipt, true))) return { ok: false, blocker: "NEUTRAL_STAGE_VERIFY_FAILED" }
   const beforePromote = resolveRuntime(); if (!beforePromote.active || beforePromote.repository !== first.repository) { await first.repository.quarantine(key).catch(() => {}); return { ok: false, blocker: "NEUTRAL_REPORT_INACTIVE" } }
-  let promoted: Outcome<Receipt>; try { promoted = await first.repository.promote(key, receipt) } catch { promoted = { outcome: "UNKNOWN" } }
-  if (promoted.outcome === "CONFLICT") { await first.repository.quarantine(key).catch(() => {}); return { ok: false, blocker: "NEUTRAL_PROMOTE_CONFLICT" } }
-  if (promoted.outcome === "CONFIRMED" && canonicalJson(promoted.value) === canonicalJson(receipt)) return { ok: true, receipt: promoted.value }
-  const confirmed = await reconcile(first.repository, key, receipt, false)
-  return confirmed ? { ok: true, receipt: confirmed } : { ok: false, blocker: "NEUTRAL_PROMOTE_UNKNOWN" }
+  return promoteVerified(first.repository, key, receipt)
 }

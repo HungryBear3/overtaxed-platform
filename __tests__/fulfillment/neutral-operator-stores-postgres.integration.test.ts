@@ -131,6 +131,8 @@ suite("Slice 1 operator stores on native PostgreSQL", () => {
       }
     }
     expect(refused).toEqual(EXPECTED_MIGRATION_REFUSALS)
+    // Offline-only addition; the historical refusal ledger above remains intact.
+    await owner.query(fs.readFileSync(path.join(process.cwd(), "prisma/qualification/ot-admission-capture.sql"), "utf8"))
     // The slice's own migration applied cleanly among them.
     expect(refused).not.toContain("20260922120000_add_ot_neutral_operator_ledgers")
 
@@ -187,6 +189,7 @@ suite("Slice 1 operator stores on native PostgreSQL", () => {
       DELETE FROM "ot_neutral_qa_review";
       DELETE FROM "ot_fulfillment_artifact";
       DELETE FROM "ot_fulfillment";
+      DELETE FROM "ot_admission_capture";
       DELETE FROM "ot_neutral_report_reservation";
     `)
     counter += 1
@@ -214,6 +217,10 @@ suite("Slice 1 operator stores on native PostgreSQL", () => {
       [sha("fingerprint"), BUNDLE, sha("manifest"), PDF, CSV, reservationId, orderId, `rk_${counter}`],
     )
     await owner.query(
+      `INSERT INTO ot_admission_capture(reservation_id,admission_sha256,delivery_binding,payload) VALUES ($1,$2,$3,'{}')`,
+      [reservationId, sha("fingerprint"), sha(`delivery-${orderId}`)],
+    )
+    await owner.query(
       `INSERT INTO "ot_payment_binding" ("order_id","session_id","payment_intent") VALUES ($1,$2,$3)`,
       [orderId, sessionId, paymentIntent],
     )
@@ -223,6 +230,11 @@ suite("Slice 1 operator stores on native PostgreSQL", () => {
     const { openNeutralQaReview } = await import("@/lib/fulfillment-runtime/neutral-qa-store")
     return openNeutralQaReview({ orderId, reviewerKey }, { db: executor })
   }
+  it("does not fall back to a PIN-only fingerprint if delivery evidence is missing", async () => {
+    await owner.query("DELETE FROM ot_admission_capture WHERE reservation_id=$1", [reservationId])
+    expect(await openQa()).toMatchObject({ok:false,blocker:"ARTIFACT_NOT_PROMOTED"})
+    expect((await owner.query("SELECT id FROM ot_neutral_qa_review")).rowCount).toBe(0)
+  })
   const readArtifact = async (
     input: Partial<{ artifactKind: string; expectedSha256: string; actorKey: string }> = {},
   ) => {

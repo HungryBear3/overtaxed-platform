@@ -22,11 +22,12 @@ import { NEUTRAL_REPORT_LIMITS, NEUTRAL_REPORT_NAME, NEUTRAL_REPORT_PRICE, NEUTR
  */
 const PLAN_TO_TIER: Record<string, "T2"> = { diy: "T2" }
 type PlanId = "diy"
-type WindowState = "open" | "closed" | "future_cycle" | "unknown"
+type WindowState = "upcoming" | "open" | "closed" | "future_cycle" | "unknown"
 type Candidate = { pin: string; address: string; city: string; township: string | null }
 type GateState = {
   code: string
   error?: string
+  recordsYear?: number
   acknowledgmentToken?: string
   window?: { township: string; status: WindowState; openDate?: string | null; closeDate?: string | null }
   candidates?: Candidate[]
@@ -188,6 +189,7 @@ export default function CheckoutPage({ initialPlan = "diy", neutralReport = fals
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           tier,
+          ...(neutralReport ? { recordsOnly: true } : {}),
           email,
           name: `${first} ${last}`.trim(),
           address,
@@ -241,7 +243,9 @@ export default function CheckoutPage({ initialPlan = "diy", neutralReport = fals
   }
 
   const isAcknowledgmentGate = gate?.code === "T2_ACKNOWLEDGMENT_REQUIRED"
-  const isOpenAcknowledgment = isAcknowledgmentGate && gate.window?.status === "open"
+  const datedRecords = neutralReport && isAcknowledgmentGate && gate.recordsYear === 2026 &&
+    (gate.window?.status === "closed" || gate.window?.status === "upcoming" || gate.window?.status === "open")
+  const isOpenAcknowledgment = isAcknowledgmentGate && (gate.window?.status === "open" || datedRecords)
   const isNeutralRefusal = neutralReport && isAcknowledgmentGate && !isOpenAcknowledgment
   const isT3Blocked = gate?.code === "T3_WINDOW_BLOCKED" || gate?.code === "NOTICE_REVIEW_REQUIRED"
   const isAmbiguous = gate?.code === "ADDRESS_AMBIGUOUS"
@@ -333,6 +337,7 @@ export default function CheckoutPage({ initialPlan = "diy", neutralReport = fals
                 {isOpenAcknowledgment && (
                   <div style={gateCardStyle} role="status">
                     <strong>{neutralReport ? NEUTRAL_REPORT_NAME : "DIY Appeal Packet"}</strong>
+                    {datedRecords && <p>2026 assessment records only. The Assessor filing window for {gate.window?.township} {gate.window?.status === "closed" ? "is closed" : gate.window?.status === "upcoming" ? "has not opened" : "is open"}. This purchase does not include filing or reserve a deadline.</p>}
                     <p style={{ margin: "8px 0" }}>{neutralReport ? NEUTRAL_REPORT_LIMITS : CC_10}</p>
                     <label style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
                       <input type="checkbox" checked={analysisAcknowledged} onChange={(e) => setAnalysisAcknowledged(e.target.checked)} />

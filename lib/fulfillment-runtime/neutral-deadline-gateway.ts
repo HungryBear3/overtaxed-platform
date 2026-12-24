@@ -22,7 +22,7 @@ export type NeutralDeadlineRawEvidence = Readonly<{
  * Parse a captured official calendar body. Runtime is default-off because no
  * ambient fetch or caller-shaped deadline can enter this boundary.
  */
-function parseNeutralOfficialCalendar(input: {
+export function parseNeutralOfficialCalendar(input: {
   sourceBytes: Buffer
   retrievedAt: string
   evaluatedAt: string
@@ -40,10 +40,11 @@ function parseNeutralOfficialCalendar(input: {
     const resolution: TownshipResolution = { inputKind: "pin", normalizedPin: input.subjectPin, normalizedAddress: null, townshipKey: key, townshipName: input.subjectTownship, resolutionSource: "official_property_record", resolvedAt: input.evaluatedAt }
     const snapshot: OfficialDeadlineSnapshot = { schemaVersion: 1, synthetic: false, sources: { assessor: { authority: "cook_county_assessor", sourceUrl: NEUTRAL_CALENDAR_URL, retrievedAt: input.retrievedAt, sourceUpdatedAt: null, contentSha256: hash, httpStatus: 200, finalUrl: NEUTRAL_CALENDAR_URL, parseStatus: "ok", parserVersion: ASSESSOR_PARSER_VERSION } }, townships: rows }
     const state = evaluateOfficialDeadlineState({ snapshot, township: resolution, stage: "assessor", evaluatedAt: input.evaluatedAt })
-    if (state.kind !== "verified" || !state.eligible || state.status !== "open") throw new Error()
+    const dated = process.env.OT_RECORDS_YEAR_ROUND === "true" && evaluated.getUTCFullYear() === 2026
+    if (state.kind !== "verified" || !state.eligible || (!dated && state.status !== "open")) throw new Error()
     const cutoff = evaluateCheckoutBusinessDayCutoff({ closeDate: state.lastFileDate, now: evaluated })
-    if (!cutoff.allowed) throw new Error()
-    const deadline: NeutralDeadlineAuthoritySnapshot = Object.freeze({ trusted: true, status: "open", closeDate: state.lastFileDate, sourceName: "Cook County Assessor", sourceUrl: NEUTRAL_CALENDAR_URL, retrievedAt: input.retrievedAt, businessDaysRemainingAtGeneration: cutoff.businessDaysRemaining, businessDayCutoffAllowed: true, townshipName: input.subjectTownship, townshipKey: key, taxYear: 2026, authorityId: "ccao-assessment-calendar", snapshotSha256: hash })
+    if (!dated && !cutoff.allowed) throw new Error()
+    const deadline: NeutralDeadlineAuthoritySnapshot = Object.freeze({ trusted: true, status: state.status, closeDate: state.lastFileDate, sourceName: "Cook County Assessor", sourceUrl: NEUTRAL_CALENDAR_URL, retrievedAt: input.retrievedAt, businessDaysRemainingAtGeneration: cutoff.businessDaysRemaining, businessDayCutoffAllowed: state.status === "open" && cutoff.allowed, townshipName: input.subjectTownship, townshipKey: key, taxYear: 2026, authorityId: "ccao-assessment-calendar", snapshotSha256: hash })
     const deadlineEvidenceSha256 = createHash("sha256").update(JSON.stringify({ deadline, sourceBytesSha256: hash })).digest("hex")
     return { ok: true, evidence: Object.freeze({ deadline, sourceBytes: Buffer.from(input.sourceBytes), sourceBytesSha256: hash, deadlineEvidenceSha256 }) }
   } catch { return { ok: false, blocker: "NEUTRAL_DEADLINE_UNAVAILABLE" } }
