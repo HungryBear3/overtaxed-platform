@@ -402,7 +402,7 @@ async function resolveProperty(address: string, selectedPin?: string) {
  * same-day rule, and the 900-second serving ceiling all apply to *this*
  * request. There is no persisted snapshot standing in for a current check.
  */
-async function snapshotFor(property: Record<string, unknown>, now: Date = new Date()): Promise<CheckoutWindowSnapshot> {
+async function snapshotFor(property: Record<string, unknown>, now: Date = new Date()) {
   const townshipName = String(property.township ?? "").trim()
   const pin = normalizePIN(String(property.pin ?? ""))
   const at = now.toISOString()
@@ -424,12 +424,13 @@ async function snapshotFor(property: Record<string, unknown>, now: Date = new Da
         showDates: false, showStatus: false, showCountdown: false, allowDeadlineCta: false,
         allowReminderSignup: false, allowDeadlineEmail: false, allowCheckout: false, allowStructuredData: false } as const
 
-  return checkoutSnapshotFromProjection({
+  const snapshot = checkoutSnapshotFromProjection({
     pin,
     fallbackTownshipName: townshipName || "Unknown",
     projection,
     policyVersion: signedPolicyVersion(),
   })
+  return { snapshot, windowEligible: projection.allowCheckout }
 }
 
 function publicWindow(snapshot: CheckoutWindowSnapshot) {
@@ -540,15 +541,18 @@ export async function POST(req: NextRequest) {
   const resolved = await resolveProperty(input.address, input.propertyPin)
   if (resolved.error) return resolved.error
   const property = resolved.property as unknown as Record<string, unknown>
-  let snapshot = await snapshotFor(property)
+  const current = await snapshotFor(property)
+  let snapshot = current.snapshot
   let neutralEvidence: null | { dataEvidenceSha256: string; sourceContentSha256: string; officialRetrievedAt: string; officialOldestRetrievedAt:string; deadlineEvidenceSha256: string; deadlineIdentitySha256: string; deadlineRetrievedAt: string; admissionSha256: string } = null
   // Default-off alternative commerce authority. This does not sign or reuse the
   // strict merits policy: it admits only the owner-approved neutral records
   // report after independently proving property shape, current-year source
   // completeness, and the official Assessor window.
-  if (!snapshot.allowCheckout && input.tier === "T2") {
+  if (input.tier === "T2" && process.env[NEUTRAL_CHECKOUT_FLAG] === "true") {
+    // Never substitute the legacy packet for the selected records product.
+    snapshot = { ...snapshot, allowCheckout: false, policyVersion: null }
     let neutralProperty: Record<string, unknown> = {}
-    if (process.env[NEUTRAL_CHECKOUT_FLAG] === "true") {
+    if (current.windowEligible) {
       const { loadNeutralCheckoutOfficialProperty, neutralDeadlineEvidence, neutralAdmissionSha256 } = await import("@/lib/commerce/neutral-checkout-runtime")
       const official = await loadNeutralCheckoutOfficialProperty(snapshot.pin)
       const deadline = neutralDeadlineEvidence(snapshot)
@@ -558,7 +562,7 @@ export async function POST(req: NextRequest) {
       }
     }
     const neutral = evaluateNeutralCheckout({ property: neutralProperty, snapshot })
-    if (neutral.allowed) snapshot = authorizeNeutralSnapshot(snapshot)
+    if (current.windowEligible && neutralEvidence && neutral.allowed) snapshot = authorizeNeutralSnapshot(snapshot)
   }
   const window = publicWindow(snapshot)
   const resolvedPropertyAddress = String(property.address ?? input.address).slice(0, 200)
@@ -573,12 +577,8 @@ export async function POST(req: NextRequest) {
   // The single payment gate, before any order row is written and before the
   // provider is asked for a Price.
   //
-  // `allowCheckout` is true only when the canonical state verified a fresh,
-  // open Assessor window for a township established by the county's own
-  // property record AND a signed eligibility policy is in force. OD-2 and OD-3
-  // are unsigned, so this closes today and will keep closing until an owner
-  // decision lands in the signed-policy registry. That is the intended state:
-  // paid eligibility must not be reachable by default.
+  // Both products need an eligible official window. The selected product
+  // additionally requires its own records admission or signed legacy policy.
   //
   // Nothing downstream may re-open it. There is no acknowledgment, token,
   // notice override, or persisted snapshot that reaches past this point.

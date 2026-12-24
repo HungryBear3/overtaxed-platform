@@ -48,16 +48,17 @@ function matchesWhere(row: OrderRow, where: Record<string, unknown>): boolean {
 }
 
 const mockReserve = jest.fn()
+const mockOfficial = jest.fn(async () => ({ property: {
+  pin: "09000000000000", class: "203", year: 2026, pin_num_cards: 1, nbhd: "12",
+  char_bldg_sf: 1200, char_yrblt: 1950, char_type_resd: "1 Story", mailed_tot: 30000,
+} }))
 jest.mock("@/lib/commerce/neutral-checkout-runtime", () => ({
-  loadNeutralCheckoutOfficialProperty: async () => ({ property: { synthetic: true } }),
+  loadNeutralCheckoutOfficialProperty: () => mockOfficial(),
   neutralDeadlineEvidence: () => ({}), neutralAdmissionSha256: () => "a".repeat(64),
   reserveNeutralCheckout: () => mockReserve(), abandonNeutralCheckout: async () => false,
   intendNeutralCheckout: async () => "synthetic-attempt", observeNeutralCheckout: async () => true,
 }))
-jest.mock("@/lib/commerce/neutral-checkout-gate", () => ({
-  ...jest.requireActual("@/lib/commerce/neutral-checkout-gate"),
-  evaluateNeutralCheckout: ({property}: {property: {synthetic?:boolean}}) => ({allowed: property.synthetic === true}),
-}))
+
 
 jest.mock("stripe", () => {
   const create = jest.fn(async (_params: Record<string, unknown>, options?: { idempotencyKey?: string }) => {
@@ -513,6 +514,36 @@ describe("POST /api/checkout/session server-authoritative OT contract reuse", ()
     // release would find half-formed rows waiting to be reused.
     expect(state.orders.size).toBe(0)
     expect(stripeModule.__create).not.toHaveBeenCalled()
+  })
+
+  it.each(["open", "unsupported", "closed"])("keeps the selected records product independent of legacy authority: %s", async scenario => {
+    const prior = process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED
+    process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED = "true"
+    mockReserve.mockResolvedValue({ ok: true })
+    if (scenario === "closed") armWindow(-1)
+    if (scenario === "unsupported") mockOfficial.mockResolvedValueOnce({ property: {
+      pin: "09000000000000", class: "299", year: 2026, pin_num_cards: 1, nbhd: "12",
+      char_bldg_sf: 1200, char_yrblt: 1950, char_type_resd: "1 Story", mailed_tot: 30000,
+    } })
+    try {
+      const result = await postT2("11111111-1111-4111-8111-111111111111")
+      if (scenario === "open") {
+        expect(result.status).toBe(200)
+        expect(mockReserve).toHaveBeenCalledTimes(1)
+        expect(Array.from(state.orders.values())[0].eligibilitySnapshot).toMatchObject({policyVersion:"ot-neutral-records-report/2026-09-15"})
+        expect(stripeModule.__create).toHaveBeenCalledTimes(1)
+      } else {
+        expect(result.status).toBe(409)
+        if (scenario === "closed") expect(mockOfficial).not.toHaveBeenCalled()
+        expect(mockReserve).not.toHaveBeenCalled()
+        expect(state.orders.size).toBe(0)
+        expect(stripeModule.__create).not.toHaveBeenCalled()
+      }
+    } finally {
+      mockReserve.mockReset()
+      if (prior === undefined) delete process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED
+      else process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED = prior
+    }
   })
 
   it.each(["refusal", "throw"])("neutral reservation %s before claim leaves a retryable pending order", async failure => {
