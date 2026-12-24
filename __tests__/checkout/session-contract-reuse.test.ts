@@ -47,6 +47,18 @@ function matchesWhere(row: OrderRow, where: Record<string, unknown>): boolean {
   })
 }
 
+const mockReserve = jest.fn()
+jest.mock("@/lib/commerce/neutral-checkout-runtime", () => ({
+  loadNeutralCheckoutOfficialProperty: async () => ({ property: { synthetic: true } }),
+  neutralDeadlineEvidence: () => ({}), neutralAdmissionSha256: () => "a".repeat(64),
+  reserveNeutralCheckout: () => mockReserve(), abandonNeutralCheckout: async () => false,
+  intendNeutralCheckout: async () => "synthetic-attempt", observeNeutralCheckout: async () => true,
+}))
+jest.mock("@/lib/commerce/neutral-checkout-gate", () => ({
+  ...jest.requireActual("@/lib/commerce/neutral-checkout-gate"),
+  evaluateNeutralCheckout: ({property}: {property: {synthetic?:boolean}}) => ({allowed: property.synthetic === true}),
+}))
+
 jest.mock("stripe", () => {
   const create = jest.fn(async (_params: Record<string, unknown>, options?: { idempotencyKey?: string }) => {
     const id = `cs_contract_${++createCount}`
@@ -501,6 +513,30 @@ describe("POST /api/checkout/session server-authoritative OT contract reuse", ()
     // release would find half-formed rows waiting to be reused.
     expect(state.orders.size).toBe(0)
     expect(stripeModule.__create).not.toHaveBeenCalled()
+  })
+
+  it.each(["refusal", "throw"])("neutral reservation %s before claim leaves a retryable pending order", async failure => {
+    const prior = process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED
+    process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED = "true"
+    mockPolicy.version = null
+    if (failure === "throw") mockReserve.mockRejectedValueOnce(new Error("reservation unavailable"))
+    else mockReserve.mockResolvedValueOnce({ok: false})
+    mockReserve.mockResolvedValueOnce({ok: true})
+    try {
+      const first = await postT2("11111111-1111-4111-8111-111111111111")
+      expect(first.status).toBe(503)
+      expect(stripeModule.__create).not.toHaveBeenCalled()
+      expect(Array.from(state.orders.values())[0].status).toBe("CHECKOUT_PENDING")
+      const next = await postT2("22222222-2222-4222-8222-222222222222")
+      expect(next.status).toBe(200)
+      expect(mockReserve).toHaveBeenCalledTimes(2)
+      expect(state.orders.size).toBe(1)
+      expect(stripeModule.__create).toHaveBeenCalledTimes(1)
+    } finally {
+      mockReserve.mockReset()
+      if (prior === undefined) delete process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED
+      else process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED = prior
+    }
   })
 
   it("recovers a lost provider response under a different nonce without a second payable session", async () => {

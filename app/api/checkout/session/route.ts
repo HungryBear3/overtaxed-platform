@@ -1004,15 +1004,11 @@ export async function POST(req: NextRequest) {
         const { reserveNeutralCheckout } = await import("@/lib/commerce/neutral-checkout-runtime")
         const reserved = await reserveNeutralCheckout({ orderId: order.id, propertyPin: snapshot.pin, ...neutralEvidence })
         if (!reserved.ok) {
-          await prisma.oTOrder.updateMany({ where: { id: order.id, status: "CHECKOUT_PENDING" } as any, data: { status: "CHECKOUT_FAILED", recoveryReason: "NEUTRAL_RESERVATION_FAILED" } as any }).catch(() => {})
-          const { abandonNeutralCheckout } = await import("@/lib/commerce/neutral-checkout-runtime")
-          await abandonNeutralCheckout(order.id).catch(() => false)
+          // No provider claim here. Preserve the pending or concurrently advanced row and any reservation for reconciliation.
           return NextResponse.json({ error: "Checkout is temporarily unavailable.", code: "NEUTRAL_RESERVATION_UNAVAILABLE" }, { status: 503 })
         }
       } catch {
-        await prisma.oTOrder.updateMany({ where: { id: order.id, status: "CHECKOUT_PENDING" } as any, data: { status: "CHECKOUT_FAILED", recoveryReason: "NEUTRAL_RESERVATION_FAILED" } as any }).catch(() => {})
-        const { abandonNeutralCheckout } = await import("@/lib/commerce/neutral-checkout-runtime")
-        await abandonNeutralCheckout(order.id).catch(() => false)
+        // No provider claim here. Preserve the pending or concurrently advanced row and any reservation for reconciliation.
         return NextResponse.json({ error: "Checkout is temporarily unavailable.", code: "NEUTRAL_RESERVATION_UNAVAILABLE" }, { status: 503 })
       }
     }
