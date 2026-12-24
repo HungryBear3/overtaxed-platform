@@ -28,6 +28,23 @@ async function withRuntimeFetch(run: (repo: TestNeutralRepository) => Promise<vo
   try { await run(repo) } finally { uninstall(); (globalThis as any).fetch = prior; jest.useRealTimers() }
 }
 
+test.each([["2026-10-01", "closed"], ["2026-08-31", "upcoming"], ["2026-09-24", "open"]])("dated report produces real files with %s calendar evidence", async (day,status) => {
+  const prior = process.env
+  process.env = { ...prior, OT_RECORDS_YEAR_ROUND: "true" }
+  try {
+    await withRuntimeFetch(async repo => {
+      jest.setSystemTime(new Date(`${day}T15:00:00Z`))
+      const result = await produceNeutralReport({orderId:"ord_dated",propertyPin:pin})
+      expect(result).toMatchObject({ok:true})
+      if(!result.ok) return
+      const write = repo.confirmed.get(result.receipt.key)!.write
+      expect(write.deadline).toMatchObject({status,businessDayCutoffAllowed:false})
+      expect(write.pdf.subarray(0,4).toString()).toBe("%PDF")
+      expect(write.csv.length).toBeGreaterThan(0)
+    })
+  } finally { process.env=prior }
+})
+
 test("global-fetch producer atomically persists exact artifacts/evidence and returns only durable receipt", async () => {
   await withRuntimeFetch(async () => {
     const result = await produceNeutralReport({ orderId: "ord_fixture", propertyPin: pin })

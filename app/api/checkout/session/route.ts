@@ -185,6 +185,7 @@ const CheckoutInput = z.object({
   checkoutKey: z.string().uuid(),
   propertyPin: z.string().max(32).optional(),
   analysisAcknowledged: z.boolean().optional(),
+  recordsOnly: z.boolean().optional(),
   acknowledgmentToken: z.string().max(3000).optional(),
   reassessmentNoticeDate: z.string().date().optional(),
   reassessmentNoticeAddress: z.string().trim().min(5).max(200).optional(),
@@ -430,7 +431,8 @@ async function snapshotFor(property: Record<string, unknown>, now: Date = new Da
     projection,
     policyVersion: signedPolicyVersion(),
   })
-  return { snapshot, windowEligible: projection.allowCheckout }
+  return { snapshot, windowEligible: projection.allowCheckout,
+    verifiedCalendar: projection.available && projection.eligible && projection.stage === "assessor" && projection.showDates }
 }
 
 function publicWindow(snapshot: CheckoutWindowSnapshot) {
@@ -543,16 +545,22 @@ export async function POST(req: NextRequest) {
   const property = resolved.property as unknown as Record<string, unknown>
   const current = await snapshotFor(property)
   let snapshot = current.snapshot
+  const recordsMode = input.tier === "T2" && process.env[NEUTRAL_CHECKOUT_FLAG] === "true"
+  const dated = recordsMode && process.env.OT_RECORDS_YEAR_ROUND === "true"
+  if ((input.recordsOnly === true && !recordsMode) || (dated && (input.recordsOnly !== true ||
+      process.env.OT_NEUTRAL_REPORT_PRODUCTION_ENABLED !== "true" || process.env.OT_NEUTRAL_REPORT_ACTIVE !== "1" || !current.verifiedCalendar))) {
+    return NextResponse.json({ code: "RECORDS_UNAVAILABLE", error: "We cannot confirm this report right now. Refresh checkout and try again. You have not been charged." }, {status: 409})
+  }
   let neutralEvidence: null | { dataEvidenceSha256: string; sourceContentSha256: string; officialRetrievedAt: string; officialOldestRetrievedAt:string; deadlineEvidenceSha256: string; deadlineIdentitySha256: string; deadlineRetrievedAt: string; admissionSha256: string } = null
   // Default-off alternative commerce authority. This does not sign or reuse the
   // strict merits policy: it admits only the owner-approved neutral records
   // report after independently proving property shape, current-year source
   // completeness, and the official Assessor window.
-  if (input.tier === "T2" && process.env[NEUTRAL_CHECKOUT_FLAG] === "true") {
+  if (recordsMode) {
     // Never substitute the legacy packet for the selected records product.
     snapshot = { ...snapshot, allowCheckout: false, policyVersion: null }
     let neutralProperty: Record<string, unknown> = {}
-    if (current.windowEligible) {
+    if (current.windowEligible || dated) {
       const { loadNeutralCheckoutOfficialProperty, neutralDeadlineEvidence, neutralAdmissionSha256 } = await import("@/lib/commerce/neutral-checkout-runtime")
       const official = await loadNeutralCheckoutOfficialProperty(snapshot.pin)
       const deadline = neutralDeadlineEvidence(snapshot)
@@ -561,8 +569,8 @@ export async function POST(req: NextRequest) {
         neutralEvidence = { dataEvidenceSha256: official.dataEvidenceSha256, sourceContentSha256: official.sourceContentSha256, officialRetrievedAt: official.officialRetrievedAt, officialOldestRetrievedAt:official.officialOldestRetrievedAt, deadlineEvidenceSha256: deadline.sha256, deadlineIdentitySha256: deadline.identitySha256, deadlineRetrievedAt: deadline.retrievedAt, admissionSha256: neutralAdmissionSha256({ pin: snapshot.pin, policy: "ot-neutral-records-report/2026-09-15", data: official.dataEvidenceSha256, deadline: deadline.sha256 }) }
       }
     }
-    const neutral = evaluateNeutralCheckout({ property: neutralProperty, snapshot })
-    if (current.windowEligible && neutralEvidence && neutral.allowed) snapshot = authorizeNeutralSnapshot(snapshot)
+    const neutral = evaluateNeutralCheckout({ property: neutralProperty, snapshot, verifiedRecordsWindow: dated })
+    if ((current.windowEligible || dated) && neutralEvidence && neutral.allowed) snapshot = authorizeNeutralSnapshot(snapshot)
   }
   const window = publicWindow(snapshot)
   const resolvedPropertyAddress = String(property.address ?? input.address).slice(0, 200)
@@ -613,7 +621,7 @@ export async function POST(req: NextRequest) {
     closeDate: snapshot.closeDate,
     now: new Date(),
   })
-  if (!businessDayCutoff.allowed) {
+  if (!dated && !businessDayCutoff.allowed) {
     return NextResponse.json(
       {
         error:
@@ -786,7 +794,8 @@ export async function POST(req: NextRequest) {
     )
     if (!validAcknowledgment) {
       return NextResponse.json({
-        error: "Confirm that OverTaxed IL prepares the packet and that you review, sign, and file it yourself.",
+        ...(dated ? { recordsYear: 2026 } : {}),
+        error: recordsMode ? "Confirm you are buying records only. No appeal will be filed." : "Confirm that OverTaxed IL prepares the packet and that you review, sign, and file it yourself.",
         code: "T2_ACKNOWLEDGMENT_REQUIRED",
         window,
         acknowledgmentToken: issueAnalysisAcknowledgmentToken(input.checkoutKey, snapshot),
@@ -1123,7 +1132,7 @@ export async function POST(req: NextRequest) {
       now: Date.now(),
       maxSeconds: STRIPE_MAX_CHECKOUT_SECONDS,
       minSeconds: STRIPE_MIN_CHECKOUT_SECONDS,
-      unboundedByWindow: Boolean(approvedNoticeOrder),
+      unboundedByWindow: dated || Boolean(approvedNoticeOrder),
     })
     if (!sessionExpiry.viable) {
       return NextResponse.json(

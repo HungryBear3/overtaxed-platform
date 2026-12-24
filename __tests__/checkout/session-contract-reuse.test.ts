@@ -516,6 +516,38 @@ describe("POST /api/checkout/session server-authoritative OT contract reuse", ()
     expect(stripeModule.__create).not.toHaveBeenCalled()
   })
 
+  it("will not sell a dated report if production is inactive", async () => {
+    const prior=process.env
+    process.env={...prior, OT_NEUTRAL_REPORT_CHECKOUT_ENABLED:"true", OT_RECORDS_YEAR_ROUND:"true", OT_NEUTRAL_REPORT_PRODUCTION_ENABLED:"true", OT_NEUTRAL_REPORT_ACTIVE:"0"}
+    try {
+      const result=await POST(request("11111111-1111-4111-8111-111111111111",{recordsOnly:true}))
+      expect((await result.json()).code).toBe("RECORDS_UNAVAILABLE")
+      expect(mockOfficial).not.toHaveBeenCalled()
+      expect(state.orders.size).toBe(0)
+    } finally { process.env=prior }
+  })
+
+  it.each([-1, 1, 20])("dated records only: verified window closes in %i days", async days => {
+    const prior = process.env
+    process.env = { ...prior, OT_NEUTRAL_REPORT_CHECKOUT_ENABLED: "true", OT_RECORDS_YEAR_ROUND: "true", OT_NEUTRAL_REPORT_PRODUCTION_ENABLED: "true", OT_NEUTRAL_REPORT_ACTIVE: "1" }
+    mockPolicy.version = null
+    mockReserve.mockResolvedValue({ ok: true })
+    armWindow(days)
+    const id = "11111111-1111-4111-8111-111111111111"
+    try {
+      const challenge = await POST(request(id, {recordsOnly: true}))
+      const body = await challenge.json()
+      expect(body).toMatchObject({code:"T2_ACKNOWLEDGMENT_REQUIRED", recordsYear:2026, window:{status:days < 0 ? "closed" : "open"}})
+      expect(state.orders.size).toBe(0)
+      expect(stripeModule.__create).not.toHaveBeenCalled()
+      const result = await postT2(id,{recordsOnly:true})
+      expect(result.status).toBe(200)
+      expect(mockReserve).toHaveBeenCalledTimes(1)
+      expect(stripeModule.__create).toHaveBeenCalledTimes(1)
+      expect(Array.from(state.orders.values())[0].windowStatus).toBe(days < 0 ? "closed" : "open")
+    } finally { process.env = prior; mockReserve.mockReset() }
+  })
+
   it.each(["open", "unsupported", "closed"])("keeps the selected records product independent of legacy authority: %s", async scenario => {
     const prior = process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED
     process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED = "true"

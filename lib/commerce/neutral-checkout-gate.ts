@@ -28,6 +28,7 @@ function first(record: Record<string, unknown>, keys: readonly string[]): unknow
 export function evaluateNeutralCheckout(input: {
   property: Record<string, unknown>
   snapshot: CheckoutWindowSnapshot
+  verifiedRecordsWindow?: boolean
   now?: Date
   env?: Readonly<Record<string, string | undefined>>
 }): NeutralCheckoutDecision {
@@ -58,13 +59,17 @@ export function evaluateNeutralCheckout(input: {
   const nowMs = (input.now ?? new Date()).getTime()
   const retrievedMs = Date.parse(snapshot.retrievedAt ?? "")
   const expiresMs = Date.parse(snapshot.freshnessExpiresAt ?? "")
-  if (snapshot.pin !== pin || snapshot.status !== "open" || snapshot.stage !== "assessor" ||
+  const dated = input.verifiedRecordsWindow === true && env.OT_RECORDS_YEAR_ROUND === "true" &&
+    env.OT_NEUTRAL_REPORT_PRODUCTION_ENABLED === "true" &&
+    ["open", "closed", "upcoming"].includes(snapshot.status) && snapshot.openDate?.startsWith("2026-") &&
+    snapshot.closeDate?.startsWith("2026-") && snapshot.openDate <= snapshot.closeDate
+  if (snapshot.pin !== pin || (!dated && snapshot.status !== "open") || snapshot.stage !== "assessor" ||
       !snapshot.townshipKey || !snapshot.closeDate || !snapshot.sourceUrl || !snapshot.retrievedAt ||
       !snapshot.freshnessExpiresAt || !Number.isFinite(retrievedMs) || !Number.isFinite(expiresMs) ||
       new Date(retrievedMs).getUTCFullYear() !== 2026 || retrievedMs > nowMs || expiresMs < nowMs || expiresMs < retrievedMs)
     return { allowed: false, blocker: "NEUTRAL_WINDOW_UNVERIFIED" }
 
-  if (!evaluateCheckoutBusinessDayCutoff({ closeDate: snapshot.closeDate, now: input.now ?? new Date() }).allowed)
+  if (!dated && !evaluateCheckoutBusinessDayCutoff({ closeDate: snapshot.closeDate, now: input.now ?? new Date() }).allowed)
     return { allowed: false, blocker: "NEUTRAL_WINDOW_CLOSING_TOO_SOON" }
   return { allowed: true, policyVersion: NEUTRAL_REPORT_COMMERCE_POLICY.version, pin }
 }

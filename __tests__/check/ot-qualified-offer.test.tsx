@@ -104,11 +104,11 @@ describe('checkout acknowledgment gate: offline synthetic component integration'
   beforeEach(() => { mockPreviewOff = true; mockPush.mockClear() })
   afterEach(() => { mockPreviewOff = false })
 
-  async function gatedCheckout(neutralReport: boolean, status: string) {
+  async function gatedCheckout(neutralReport: boolean, status: string, recordsYear?: number) {
     const fetchMock = jest.fn().mockResolvedValue({
       ok: false,
       status: 409,
-      json: async () => ({ code: 'T2_ACKNOWLEDGMENT_REQUIRED', acknowledgmentToken: 'synthetic-token', window: { township: 'Lake View', status } }),
+      json: async () => ({ code: 'T2_ACKNOWLEDGMENT_REQUIRED', acknowledgmentToken: 'synthetic-token', recordsYear, window: { township: 'Lake View', status } }),
     })
     global.fetch = fetchMock
     const { container } = render(<CheckoutPage neutralReport={neutralReport} />)
@@ -123,6 +123,19 @@ describe('checkout acknowledgment gate: offline synthetic component integration'
     expect(sessionCalls()).toHaveLength(1)
     return { container, form, sessionCalls }
   }
+
+  test.each(['closed','upcoming'])('explicit dated records consent for %s', async status => {
+    const {form,sessionCalls} = await gatedCheckout(true,status,2026)
+    expect(screen.getByRole('status').textContent).toContain('2026 assessment records')
+    expect(screen.getByRole('status').textContent).toContain(status === 'closed' ? 'is closed' : 'has not opened')
+    const ack = screen.getByRole('checkbox') as HTMLInputElement
+    expect(ack.checked).toBe(false)
+    await act(async () => { fireEvent.submit(form) })
+    expect(sessionCalls()).toHaveLength(1)
+    fireEvent.click(ack)
+    await act(async () => { fireEvent.submit(form) })
+    expect(JSON.parse(sessionCalls()[1][1].body)).toMatchObject({recordsOnly:true, analysisAcknowledged:true})
+  })
 
   test.each([true, false])('open T2 acknowledgment follows product and requires consent: neutral=%s', async neutral => {
     const { form, sessionCalls } = await gatedCheckout(neutral, 'open')

@@ -164,8 +164,12 @@ function formatNeutralReportContent(input: NeutralReportInputs): NeutralReportCo
       deadline.townshipKey !== subjectTownshipKey || deadline.townshipKey !== townshipKeyFromName(deadline.townshipName) ||
       !Number.isFinite(deadlineRetrievedMs) || !Number.isFinite(generatedMs) || deadlineRetrievedMs > generatedMs || generatedMs - deadlineRetrievedMs > 86_400_000)
     return { ok: false, blocker: "UNTRUSTED_DEADLINE_AUTHORITY" }
-  if (deadline.status !== "open") return { ok: false, blocker: "FILING_WINDOW_NOT_OPEN" }
-  if (deadline.businessDaysRemainingAtGeneration == null || deadline.businessDaysRemainingAtGeneration < 3 || deadline.businessDayCutoffAllowed !== true || !Number.isFinite(closeMs) || closeMs < generatedMs)
+  // The dated product reports the verified Assessor status, not filing eligibility.
+  const dated = process.env.OT_RECORDS_YEAR_ROUND === "true" &&
+    ["closed", "upcoming", "open"].includes(deadline.status) && Number.isFinite(closeMs) &&
+    deadline.closeDate?.startsWith("2026-")
+  if (!dated && deadline.status !== "open") return { ok: false, blocker: "FILING_WINDOW_NOT_OPEN" }
+  if (!dated && (deadline.businessDaysRemainingAtGeneration == null || deadline.businessDaysRemainingAtGeneration < 3 || deadline.businessDayCutoffAllowed !== true || !Number.isFinite(closeMs) || closeMs < generatedMs))
     return { ok: false, blocker: "INSUFFICIENT_BUSINESS_DAYS" }
   const subjectPin = subject.pin
   if (!/^\d{14}$/.test(subjectPin) || input.orderPropertyPin !== subjectPin) return { ok: false, blocker: "ORDER_PROPERTY_MISMATCH" }
@@ -298,7 +302,7 @@ function formatNeutralReportContent(input: NeutralReportInputs): NeutralReportCo
     "3. MATCHING PROPERTIES AND VISIBLE ARITHMETIC",
   ]
   for (const row of attached.valued) lines.push(`${row.pin} | ${clean(input.addresses.get(row.pin))} | ${row.buildingSqft} sq ft | ${row.yearBuilt} | $${row.assessedTotalValue} / ${row.buildingSqft} = $${fixed(row.assessedPerSqft)} per sq ft`)
-  lines.push("", "No median, relative gap, merits threshold, or conclusion is applied.", "", "4. OFFICIAL FILING WINDOW", `Status: ${deadline.status}; closes: ${clean(deadline.closeDate) || "not published"}`, `Source: ${clean(deadline.sourceName)} - ${clean(deadline.sourceUrl)}`, `Retrieved: ${deadline.retrievedAt}`, "", "5. SOURCE RECEIPTS")
+  lines.push("", "No median, relative gap, merits threshold, or conclusion is applied.", "", "4. OFFICIAL FILING WINDOW", `Status: ${deadline.status}; last filing date: ${clean(deadline.closeDate) || "not published"}`, "Records only. No appeal is filed with this purchase.", `Source: ${clean(deadline.sourceName)} - ${clean(deadline.sourceUrl)}`, `Retrieved: ${deadline.retrievedAt}`, "", "5. SOURCE RECEIPTS")
   for (const source of sources) lines.push(`${clean(source.datasetTitle)} (${clean(source.datasetId)})`, `  ${clean(source.url)}`, `  retrieved ${source.retrievedAt}`, `  content sha256 ${source.contentSha256 ?? "not available from source"}`)
   lines.push("", "6. PROVENANCE MANIFEST", canonicalJson(manifest), "")
   return { ok: true, text: lines.join("\n"), csv, manifest }
