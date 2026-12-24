@@ -841,6 +841,8 @@ export async function POST(req: NextRequest) {
   let orderId: string | null = null
   let claimedCheckoutContract: Record<string, unknown> | null = null
   let neutralAttemptId: string | null = null
+  /** The attempt this request claimed, so a late failure cannot touch a newer one. */
+  let claimedLease: { attempt: number; updatedAt: Date; checkoutSessionExpiresAt: Date } | null = null
   /**
    * Did THIS request create the canonical order row? Only a `true` here may
    * ever produce an `organic` or `campaign` first touch.
@@ -1095,6 +1097,7 @@ export async function POST(req: NextRequest) {
         }
         order.status = "CHECKOUT_PENDING"
         order.stripeSessionId = null
+        order.checkoutSessionExpiresAt = null
         ;(order as { attempt?: number }).attempt = (((order as { attempt?: number }).attempt) ?? 0) + 1
       } else {
         return NextResponse.json(
@@ -1126,13 +1129,34 @@ export async function POST(req: NextRequest) {
       minSeconds: STRIPE_MIN_CHECKOUT_SECONDS,
       unboundedByWindow: Boolean(approvedNoticeOrder),
     })
-    const expiresAt = sessionExpiry.expiresAtEpochSeconds
     if (!sessionExpiry.viable) {
       return NextResponse.json(
         { error: "There is not enough filing-window time left to start checkout.", code: "CHECKOUT_WINDOW_TOO_CLOSE", window },
         { status: 409 },
       )
     }
+
+    // The provider expiry belongs to the attempt, not to the request. It is
+    // written by the claim CAS below, before the provider is called, so a retry
+    // after a lost response replays the same parameters under the same key.
+    //
+    // Two cases have no safe replay and are refused before any claim: a bound
+    // expiry that has passed, and a row that left CHECKOUT_PENDING without a
+    // recorded expiry (claimed before the expiry was bound at claim time). In
+    // both, an earlier session may exist and may have been paid.
+    const boundExpiry = order.checkoutSessionExpiresAt instanceof Date
+      ? Math.floor(order.checkoutSessionExpiresAt.getTime() / 1000)
+      : null
+    const providerOutcomeUnresolved = boundExpiry === null
+      ? order.status !== "CHECKOUT_PENDING"
+      : !Number.isSafeInteger(boundExpiry) || boundExpiry <= Math.floor(Date.now() / 1000) || boundExpiry > sessionExpiry.expiresAtEpochSeconds
+    if (providerOutcomeUnresolved) {
+      return NextResponse.json(
+        { error: "We could not confirm the outcome of an earlier checkout attempt. Please contact support.", code: "CHECKOUT_STATE_UNRESOLVED" },
+        { status: 409 },
+      )
+    }
+    const expiresAt = boundExpiry ?? sessionExpiry.expiresAtEpochSeconds
 
     claimedCheckoutContract = {
       id: order.id,
@@ -1146,7 +1170,7 @@ export async function POST(req: NextRequest) {
       windowStatus: snapshot.status,
       windowOpenDate: snapshot.openDate ? new Date(`${snapshot.openDate}T12:00:00Z`) : null,
       windowCloseDate: snapshot.closeDate ? new Date(`${snapshot.closeDate}T12:00:00Z`) : null,
-      windowSourceUpdated: snapshot.retrievedAt,
+      windowSourceUpdated: order.windowSourceUpdated ?? null,
       // As above: bind the row as read, so a retry of the same purchase can
       // still claim its own order.
       eligibilitySnapshot: { equals: order.eligibilitySnapshot },
@@ -1158,21 +1182,24 @@ export async function POST(req: NextRequest) {
     }
     const observedStatus = order.status
     const observedAttempt = (order as { attempt?: number }).attempt ?? 0
+    const lease = { attempt: observedAttempt, updatedAt: new Date(), checkoutSessionExpiresAt: new Date(expiresAt * 1000) }
     const claimWhere = {
       ...claimedCheckoutContract,
       attempt: observedAttempt,
       status: observedStatus,
+      checkoutSessionExpiresAt: order.checkoutSessionExpiresAt ?? null,
       ...(observedStatus === "CHECKOUT_CREATING" ? { updatedAt: order.updatedAt } : {}),
     }
     const claimed = await prisma.oTOrder.updateMany({
       where: claimWhere as any,
-      data: { status: "CHECKOUT_CREATING" },
+      data: { status: "CHECKOUT_CREATING", updatedAt: lease.updatedAt, checkoutSessionExpiresAt: lease.checkoutSessionExpiresAt } as any,
     })
     if (claimed.count !== 1) {
       return resolveLostCheckoutClaim(order.id, stripe)
     }
 
     const baseUrl = process.env.NEXTAUTH_URL || "https://www.overtaxed-il.com"
+    claimedLease = lease
     const providerIdempotencyKey=`ot:${(order as { contractKey?: string }).contractKey}:${(order as { attempt?: number }).attempt ?? 0}`
     if(snapshot.policyVersion==="ot-neutral-records-report/2026-09-15"){
       const {intendNeutralCheckout,neutralAdmissionSha256}=await import("@/lib/commerce/neutral-checkout-runtime")
@@ -1191,7 +1218,9 @@ export async function POST(req: NextRequest) {
         orderId: order.id,
         tier: input.tier,
         windowStatus: snapshot.status,
-        windowRetrievedAt: snapshot.retrievedAt ?? "",
+        // From the persisted snapshot, which the claim binds: a re-evaluation
+        // may carry a newer retrieval instant and would break the replay.
+        windowRetrievedAt: (order.eligibilitySnapshot as CheckoutWindowSnapshot | null)?.retrievedAt ?? "",
         // Readback of the immutable row, never this request's codes. On a retry
         // the two differ, and the durable one is the one that is true.
         ...attributionMetadata(attributionRow),
@@ -1205,7 +1234,7 @@ export async function POST(req: NextRequest) {
     if (!session.url) throw new Error("Stripe Checkout session returned no hosted URL")
 
     const finalized = await prisma.oTOrder.updateMany({
-      where: { ...claimedCheckoutContract, attempt: observedAttempt, status: "CHECKOUT_CREATING" } as any,
+      where: { ...claimedCheckoutContract, ...lease, status: "CHECKOUT_CREATING" } as any,
       data: {
         stripeSessionId: session.id,
         checkoutSessionExpiresAt: new Date(expiresAt * 1000),
@@ -1216,10 +1245,10 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ url: session.url })
   } catch (error) {
     console.error("[checkout/session] checkout creation failed", error)
-    if (orderId && claimedCheckoutContract) {
+    if (orderId && claimedCheckoutContract && claimedLease) {
       try {
         const failed = await prisma.oTOrder.updateMany({
-          where: { ...claimedCheckoutContract, id: orderId, status: "CHECKOUT_CREATING" },
+          where: { ...claimedCheckoutContract, id: orderId, ...claimedLease, status: "CHECKOUT_CREATING" } as any,
           data: { status: "CHECKOUT_FAILED" },
         })
         if (failed.count !== 1) {
