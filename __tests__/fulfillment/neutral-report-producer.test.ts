@@ -1,7 +1,13 @@
+/** @jest-environment node */
 import { ASSESSOR_CONTEXT } from "@/lib/deadlines/assessor-calendar-context"
 import { TOWNSHIPS } from "@/lib/townships"
 import { produceNeutralReport } from "@/lib/fulfillment-runtime/neutral-report-producer"
 import { installNeutralTestRuntime, TestNeutralRepository } from "@/test-support/neutral-report-runtime"
+
+import { neutralOrderReservationKey } from "@/lib/commerce/neutral-report-policy"
+import { prismaNeutralReportRepository } from "@/lib/fulfillment-runtime/neutral-report-repository"
+const mockRows = jest.fn()
+jest.mock("@/lib/fulfillment-runtime/neutral-db", () => ({neutralPrisma: () => ({$queryRaw:mockRows})}))
 
 const pin = "14000000000000", other = "14000000000001"
 const field = (label: string, key: string) => `<div><span class="label-a">${label}</span><div class="field--name-field-${key}"><time datetime="2026-09-${key === "last-file-date" ? "24" : "01"}T12:00:00Z">9/${key === "last-file-date" ? "24" : "01"}/2026</time></div></div>`
@@ -43,6 +49,19 @@ test.each([["2026-10-01", "closed"], ["2026-08-31", "upcoming"], ["2026-09-24", 
       expect(write.csv.length).toBeGreaterThan(0)
     })
   } finally { process.env=prior }
+})
+
+test("production reserve accepts the real producer key only for that parcel", async () => {
+  await withRuntimeFetch(async () => {
+    const orderId = "ord_key_parity"
+    const result = await produceNeutralReport({orderId,propertyPin:pin})
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const row = {orderId, reservationKey:neutralOrderReservationKey(orderId), status:"RESERVED"}
+    mockRows.mockResolvedValueOnce([{...row,propertyPin:other}]).mockResolvedValueOnce([{...row,propertyPin:pin}])
+    await expect(prismaNeutralReportRepository.reserve(orderId,result.receipt.key)).resolves.toEqual({outcome:"CONFLICT"})
+    await expect(prismaNeutralReportRepository.reserve(orderId,result.receipt.key)).resolves.toEqual({outcome:"CONFIRMED",value:null})
+  })
 })
 
 test("global-fetch producer atomically persists exact artifacts/evidence and returns only durable receipt", async () => {

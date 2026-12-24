@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import { Prisma } from "@prisma/client"
 import { neutralPrisma } from "@/lib/fulfillment-runtime/neutral-db"
 import { normalizePIN } from "@/lib/cook-county"
-import { NEUTRAL_REPORT_COMMERCE_POLICY, neutralOrderReservationKey } from "@/lib/commerce/neutral-report-policy"
+import { NEUTRAL_REPORT_COMMERCE_POLICY, neutralBundleKey, neutralOrderReservationKey } from "@/lib/commerce/neutral-report-policy"
 import { neutralReportDigest, type NeutralReportReceipt, type NeutralReportRepository, type NeutralReportWrite } from "@/lib/fulfillment/neutral-report-content"
 import { prepareNeutralBundle, readNeutralBundle, writePreparedNeutralBundle } from "@/lib/fulfillment-runtime/neutral-report-storage"
 import { inNeutralTransaction,type NeutralDbExecutor } from "@/lib/fulfillment-runtime/neutral-db-executor"
@@ -34,7 +34,8 @@ export const prismaNeutralReportRepository: NeutralReportRepository = {
   async reserve(orderId, key) {
     const rows = await db.$queryRaw<Row[]>(Prisma.sql`SELECT r."id", r."order_id" AS "orderId", r."reservation_key" AS "reservationKey", r."property_fingerprint" AS "propertyFingerprint", o."propertyPin", r."status"::text AS "status", r."bundle_sha256" AS "bundleSha256", r."private_references" AS "privateReferences" FROM "ot_neutral_report_reservation" r JOIN "ot_neutral_runtime_order" o ON o."id"=r."order_id" WHERE r."order_id"=${orderId} LIMIT 1`)
     if (!rows[0]) return {outcome:"UNKNOWN"}
-    const expectedKey=`neutral-order/${neutralReportDigest(JSON.stringify({orderId,propertyPin:rows[0].propertyPin,productPolicyVersion:NEUTRAL_REPORT_COMMERCE_POLICY.version}))}`
+    if (!rows[0].propertyPin || !/^\d{14}$/.test(rows[0].propertyPin)) return {outcome:"CONFLICT"}
+    const expectedKey = neutralBundleKey(orderId, rows[0].propertyPin, NEUTRAL_REPORT_COMMERCE_POLICY.version)
     if (key!==expectedKey || rows[0].reservationKey!==neutralOrderReservationKey(orderId) || !["RESERVED","STAGED","PROMOTED"].includes(rows[0].status)) return {outcome:"CONFLICT"}
     const value = rows[0]?.status === "PROMOTED" ? ref(rows[0]) : null
     return { outcome: "CONFIRMED", value: value?.receipt ?? null }

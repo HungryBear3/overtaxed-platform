@@ -22,7 +22,7 @@ import { canonicalNeutralSourceOrder } from "@/lib/fulfillment-runtime/neutral-e
 import { renderDeterministicTextPdf } from "@/lib/fulfillment/neutral-report-pdf"
 import { loadNeutralOfficialCalendarRuntime, verifyAndCopyNeutralDeadlineEvidence } from "@/lib/fulfillment-runtime/neutral-deadline-gateway"
 import { readNeutralOfficialBytesRuntime, verifyAndCopyNeutralEvidence } from "@/lib/fulfillment-runtime/neutral-raw-gateway"
-import { NEUTRAL_REPORT_COMMERCE_POLICY, neutralOrderReservationKey } from "@/lib/commerce/neutral-report-policy"
+import { NEUTRAL_REPORT_COMMERCE_POLICY, neutralBundleKey, neutralOrderReservationKey } from "@/lib/commerce/neutral-report-policy"
 
 export const NEUTRAL_REPORT_PRODUCER_VERSION = "ot-neutral-records-report/1.0.0"
 export const NEUTRAL_REPORT_TEMPLATE_VERSION = "ot-neutral-records-report-pdf-csv/1.0.0"
@@ -333,7 +333,7 @@ function verifyWrite(write: Write, expected: Receipt): boolean {
   if (write.key !== expected.key || bundleBytes(write) > MAX_BUNDLE_BYTES || neutralReportDigest(write.pdf) !== expected.pdfSha256 || neutralReportDigest(write.csv) !== expected.csvSha256 || neutralReportDigest(write.manifestJson) !== expected.manifestSha256) return false
   let manifest: NeutralReportManifest
   try { manifest = JSON.parse(write.manifestJson) } catch { return false }
-  const expectedKey = `neutral-order/${neutralReportDigest(canonicalJson({ orderId: manifest.orderId, propertyPin: manifest.subjectPin, productPolicyVersion: manifest.commercePolicyVersion }))}`
+  const expectedKey = neutralBundleKey(manifest.orderId, manifest.subjectPin, manifest.commercePolicyVersion)
   if (expectedKey !== expected.key || manifest.commercePolicyVersion !== NEUTRAL_REPORT_COMMERCE_POLICY.version || manifest.producerVersion !== NEUTRAL_REPORT_PRODUCER_VERSION || manifest.templateVersion !== NEUTRAL_REPORT_TEMPLATE_VERSION || manifest.strictQualificationAuthorized !== false) return false
   const calendarHash = neutralReportDigest(write.calendarBytes)
   const deadlineDigest = neutralReportDigest(JSON.stringify({ deadline: write.deadline, sourceBytesSha256: calendarHash }))
@@ -367,7 +367,7 @@ export async function produceNeutralReport(input: { orderId: string; propertyPin
     try { const bound = await first.repository.readOrderBinding(orderKey); if (bound !== input.propertyPin) return { ok: false, blocker: bound ? "NEUTRAL_REPLAY_CONFLICT" : "NEUTRAL_RESERVATION_UNKNOWN" } }
     catch { return { ok: false, blocker: "NEUTRAL_RESERVATION_UNKNOWN" } }
   } else if (orderReservation.value !== input.propertyPin) return { ok: false, blocker: "NEUTRAL_REPLAY_CONFLICT" }
-  const key = `neutral-order/${neutralReportDigest(canonicalJson({ orderId: input.orderId, propertyPin: input.propertyPin, productPolicyVersion: NEUTRAL_REPORT_COMMERCE_POLICY.version }))}`
+  const key = neutralBundleKey(input.orderId, input.propertyPin, NEUTRAL_REPORT_COMMERCE_POLICY.version)
   let reservation: Outcome<Receipt | null>
   try { reservation = await first.repository.reserve(input.orderId, key) } catch { return { ok: false, blocker: "NEUTRAL_RESERVATION_UNKNOWN" } }
   if (reservation.outcome !== "CONFIRMED") return { ok: false, blocker: reservation.outcome === "CONFLICT" ? "NEUTRAL_RESERVATION_CONFLICT" : "NEUTRAL_RESERVATION_UNKNOWN" }

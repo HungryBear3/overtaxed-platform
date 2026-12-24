@@ -25,6 +25,12 @@ export function resolveNeutralReportCommercePolicy(): NeutralReportCommercePolic
   return NEUTRAL_REPORT_COMMERCE_POLICY
 }
 
+/** Preserve the original producer's canonical JSON key order on every reader. */
+export function neutralBundleKey(orderId: string, propertyPin: string, productPolicyVersion: string): string {
+  const identity = JSON.stringify({ orderId, productPolicyVersion, propertyPin })
+  return `neutral-order/${createHash("sha256").update(identity).digest("hex")}`
+}
+
 export function neutralOrderReservationKey(orderId: string): string {
   // Kept deliberately simple and shared by checkout and producer; callers may
   // not invent a second reservation namespace or bind a request PIN into it.
