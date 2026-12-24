@@ -66,7 +66,8 @@ export function evaluateNeutralCheckout(input: {
   if (snapshot.pin !== pin || (!dated && snapshot.status !== "open") || snapshot.stage !== "assessor" ||
       !snapshot.townshipKey || !snapshot.closeDate || !snapshot.sourceUrl || !snapshot.retrievedAt ||
       !snapshot.freshnessExpiresAt || !Number.isFinite(retrievedMs) || !Number.isFinite(expiresMs) ||
-      new Date(retrievedMs).getUTCFullYear() !== 2026 || retrievedMs > nowMs || expiresMs < nowMs || expiresMs < retrievedMs)
+      new Date(nowMs).getUTCFullYear() !== 2026 || new Date(retrievedMs).getUTCFullYear() !== 2026 ||
+      retrievedMs > nowMs || expiresMs <= nowMs)
     return { allowed: false, blocker: "NEUTRAL_WINDOW_UNVERIFIED" }
 
   if (!dated && !evaluateCheckoutBusinessDayCutoff({ closeDate: snapshot.closeDate, now: input.now ?? new Date() }).allowed)

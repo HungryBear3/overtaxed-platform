@@ -311,7 +311,18 @@ async function findOtOrderByCheckoutKey(checkoutKey: string) {
   return prisma.oTOrder.findUnique({ where: { checkoutKey } as any })
 }
 
-async function resolveLostCheckoutClaim(orderId: string, stripe: Stripe) {
+// Release a neutral payment URL only while its exact persisted expiry is
+// corroborated by the provider and within the winning capture's lifetime.
+function checkoutLink(session: Stripe.Checkout.Session, bound: Date | null, cutoff: number | null) {
+  if (cutoff !== null && (session.status !== "open" || !Number.isSafeInteger(session.expires_at) ||
+      !(bound instanceof Date) || session.expires_at * 1000 !== bound.getTime() ||
+      session.expires_at > cutoff || bound.getTime() <= Date.now())) {
+    return NextResponse.json({code:"CHECKOUT_STATE_UNRESOLVED",error:"We cannot verify this checkout. Contact support."},{status:409})
+  }
+  return NextResponse.json({url:session.url})
+}
+
+async function resolveLostCheckoutClaim(orderId: string, stripe: Stripe, cutoff: number | null) {
   if (typeof prisma.oTOrder.findUnique !== "function") {
     return NextResponse.json(
       { error: "A checkout session is already being created. Refresh in a moment.", code: "CHECKOUT_ALREADY_STARTED" },
@@ -333,7 +344,7 @@ async function resolveLostCheckoutClaim(orderId: string, stripe: Stripe) {
   }
   if (current.status === "CHECKOUT_CREATED" && current.stripeSessionId) {
     const prior = await stripe.checkout.sessions.retrieve(current.stripeSessionId)
-    if (prior?.status === "open" && prior.url) return NextResponse.json({ url: prior.url })
+    if (prior?.status === "open" && prior.url) return checkoutLink(prior, current.checkoutSessionExpiresAt, cutoff)
   }
   return NextResponse.json(
     { error: "A checkout session is already being created. Refresh in a moment.", code: "CHECKOUT_ALREADY_STARTED" },
@@ -1024,7 +1035,9 @@ export async function POST(req: NextRequest) {
         const reserved = await reserveNeutralCheckout({ orderId: order.id, propertyPin: snapshot.pin, ...neutralEvidence })
         if (reserved.ok && "evidenceExpiresAt" in reserved && Number.isSafeInteger(reserved.evidenceExpiresAt)) {
           // Hold two hours for generation after the latest permitted payment.
-          evidenceCutoff = Math.floor(Number(reserved.evidenceExpiresAt)/1000) - 7200
+          // Report generation accepts 2026 UTC only, even for a fresh capture.
+          evidenceCutoff = Math.min(Math.floor(Number(reserved.evidenceExpiresAt)/1000),
+            Date.parse("2026-12-31T23:59:59Z") / 1000) - 7200
         } else {
           // No provider claim here. Preserve the pending or concurrently advanced row and any reservation for reconciliation.
           return NextResponse.json({ error: "Checkout is temporarily unavailable.", code: "NEUTRAL_RESERVATION_UNAVAILABLE" }, { status: 503 })
@@ -1104,7 +1117,7 @@ export async function POST(req: NextRequest) {
     }
     if (order.status === "CHECKOUT_CREATED" && order.stripeSessionId) {
       const prior = await stripe.checkout.sessions.retrieve(order.stripeSessionId)
-      if (prior?.status === "open" && prior.url) return NextResponse.json({ url: prior.url })
+      if (prior?.status === "open" && prior.url) return checkoutLink(prior, order.checkoutSessionExpiresAt, evidenceCutoff)
       if ((prior as { status?: string | null })?.status === "expired" || (prior as { status?: string | null })?.status === "canceled") {
         const advanced = await prisma.oTOrder.updateMany({
           where: { id: order.id, contractKey: (order as { contractKey?: string }).contractKey, attempt: (order as { attempt?: number }).attempt ?? 0, stripeSessionId: order.stripeSessionId, status: "CHECKOUT_CREATED" } as any,
@@ -1216,7 +1229,7 @@ export async function POST(req: NextRequest) {
       data: { status: "CHECKOUT_CREATING", updatedAt: lease.updatedAt, checkoutSessionExpiresAt: lease.checkoutSessionExpiresAt } as any,
     })
     if (claimed.count !== 1) {
-      return resolveLostCheckoutClaim(order.id, stripe)
+      return resolveLostCheckoutClaim(order.id, stripe, evidenceCutoff)
     }
 
     const baseUrl = process.env.NEXTAUTH_URL || "https://www.overtaxed-il.com"
@@ -1231,7 +1244,7 @@ export async function POST(req: NextRequest) {
           where: { ...claimedCheckoutContract, ...lease, status: "CHECKOUT_CREATING" } as any,
           data: boundExpiry === null ? {status:"CHECKOUT_PENDING",checkoutSessionExpiresAt:null} : {status:"CHECKOUT_FAILED"},
         })
-        if(released.count!==1) return resolveLostCheckoutClaim(order.id,stripe)
+        if(released.count!==1) return resolveLostCheckoutClaim(order.id,stripe,evidenceCutoff)
         return NextResponse.json({code:"CHECKOUT_INTENT_UNAVAILABLE", error:"Checkout could not be confirmed. Try again or contact support."},{status:503})
       }
     }
@@ -1271,7 +1284,7 @@ export async function POST(req: NextRequest) {
       } as any,
     })
     if (finalized.count !== 1) throw new Error("Checkout contract changed before provider finalization")
-    return NextResponse.json({ url: session.url })
+    return checkoutLink(session, lease.checkoutSessionExpiresAt, evidenceCutoff)
   } catch (error) {
     console.error("[checkout/session] checkout creation failed", error)
     if (orderId && claimedCheckoutContract && claimedLease) {

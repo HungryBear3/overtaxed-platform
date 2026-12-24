@@ -72,10 +72,10 @@ jest.mock("stripe", () => {
       id,
       url,
       status: "open",
-      expires_at: Math.floor((nowMs + 60 * 60 * 1000) / 1000),
+      expires_at: _params.expires_at,
       idempotencyKey: options?.idempotencyKey ?? null,
     })
-    return { id, url }
+    return { id, url, status:"open", expires_at:_params.expires_at }
   })
   const retrievePrice = jest.fn(async (id: string) => ({
     id,
@@ -543,6 +543,57 @@ describe("POST /api/checkout/session server-authoritative OT contract reuse", ()
       expect(await response.json()).toMatchObject({code:failure==="source"?"RECORDS_UNAVAILABLE":"CHECKOUT_INTENT_UNAVAILABLE"})
       expect(stripeModule.__create).not.toHaveBeenCalled()
       if(failure==="intent")expect((await postT2(id,{recordsOnly:true})).status).toBe(200)
+    } finally {process.env=prior;mockReserve.mockReset()}
+  })
+
+  it.each(["20:00", "21:40"])("reserves generation time before UTC records year ends at %s", async clock => {
+    const prior=process.env
+    process.env={...prior,OT_NEUTRAL_REPORT_CHECKOUT_ENABLED:"true",OT_RECORDS_YEAR_ROUND:"true",OT_NEUTRAL_REPORT_ACTIVE:"1",OT_NEUTRAL_REPORT_PRODUCTION_ENABLED:"true"}
+    nowMs=Date.parse(`2026-12-31T${clock}:00Z`)
+    jest.setSystemTime(nowMs)
+    armWindow(-1)
+    mockReserve.mockResolvedValue({ok:true})
+    try {
+      const res=await postT2("11111111-1111-4111-8111-111111111111",{recordsOnly:true})
+      if(clock==="21:40") {
+        expect(res.status).toBe(409)
+        expect(stripeModule.__create).not.toHaveBeenCalled()
+      } else {
+        expect(res.status).toBe(200)
+        expect(stripeModule.__create.mock.calls[0][0].expires_at).toBe(Date.parse("2026-12-31T21:59:59Z")/1000)
+      }
+    } finally {process.env=prior;mockReserve.mockReset()}
+  })
+
+  it("withholds a new records URL when provider expiry differs from the bound expiry",async()=>{
+    const prior=process.env
+    process.env={...prior,OT_NEUTRAL_REPORT_CHECKOUT_ENABLED:"true",OT_RECORDS_YEAR_ROUND:"true",OT_NEUTRAL_REPORT_ACTIVE:"1",OT_NEUTRAL_REPORT_PRODUCTION_ENABLED:"true"}
+    armWindow(-1)
+    mockReserve.mockResolvedValue({ok:true})
+    stripeModule.__create.mockResolvedValueOnce({id:"cs_test_drift",url:"https://checkout.example.invalid",status:"open",expires_at:Math.floor(nowMs/1000)+90000})
+    try {
+      const result=await postT2("11111111-1111-4111-8111-111111111111",{recordsOnly:true})
+      expect(stripeModule.__create).toHaveBeenCalledTimes(1)
+      expect(result.status).toBe(409)
+      expect(await result.json()).not.toHaveProperty("url")
+    } finally {process.env=prior;mockReserve.mockReset()}
+  })
+
+  it.each(["expired", "long", "missing", "valid"])("checks records session authority on reuse: %s",async scenario=>{
+    const prior=process.env
+    process.env={...prior,OT_NEUTRAL_REPORT_CHECKOUT_ENABLED:"true",OT_RECORDS_YEAR_ROUND:"true",OT_NEUTRAL_REPORT_ACTIVE:"1",OT_NEUTRAL_REPORT_PRODUCTION_ENABLED:"true"}
+    armWindow(-1)
+    mockReserve.mockResolvedValue({ok:true})
+    const buy=()=>postT2("11111111-1111-4111-8111-111111111111",{recordsOnly:true})
+    try {
+      expect((await buy()).status).toBe(200)
+      const session=Array.from(state.stripeSessions.values())[0]
+      const expiry=stripeModule.__create.mock.calls[0][0].expires_at
+      session.expires_at=scenario==="expired" ? Math.floor(nowMs/1000) : scenario==="long" ? expiry+1 : scenario==="missing" ? undefined : expiry
+      const replay=await buy()
+      expect(replay.status).toBe(scenario==="valid"?200:409)
+      if(scenario!=="valid")expect(await replay.json()).not.toHaveProperty("url")
+      expect(stripeModule.__create).toHaveBeenCalledTimes(1)
     } finally {process.env=prior;mockReserve.mockReset()}
   })
 
