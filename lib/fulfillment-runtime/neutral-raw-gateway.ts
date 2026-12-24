@@ -436,6 +436,27 @@ export async function readFreePoolRuntime(input: { propertyPin: string; deadline
   })
 }
 
+/** Rebuild only the sequential paid acquisition from the original page sequence.
+ * Recompute every URL, source role, normalized record and receipt, then require
+ * the original admitted evidence digest. No network fallback or new timestamps. */
+export async function replayPaidPages(pin: string, pages: Array<{at:string; bytes:string}>, expected:string, now:number) {
+  if (!Array.isArray(pages) || !pages.length || pages.length > MAX_REQUESTS) return null
+  let index=0, clock=Date.parse(pages[0].at)
+  const result=await readNeutralOfficialBytes({propertyPin:pin}, {
+    now:()=>new Date(clock),
+    fetch:async url=>{
+      const page=pages[index++]
+      clock=Date.parse(page.at)
+      if (!Number.isFinite(clock) || clock>now || now-clock>86400000 || new Date(clock).toISOString()!==page.at ||
+          typeof page.bytes!=="string" || page.bytes.length>2_666_668) throw new Error("Invalid source receipt")
+      const bytes=Buffer.from(page.bytes,"base64")
+      if(!isUtf8(bytes) || bytes.toString("base64")!==page.bytes) throw new Error("Invalid source bytes")
+      return {url,ok:true,status:200,redirected:false,headers:{get:()=>"application/json"},text:async()=>bytes.toString("utf8")}
+    },
+  })
+  return result.ok && index===pages.length && result.evidence.dataEvidenceSha256===expected ? result.evidence : null
+}
+
 /** Mandatory persistence boundary: verify all receipts and return deep byte copies. */
 export function verifyAndCopyNeutralEvidence(evidence: NeutralRawEvidence): ExactSourcePage[] | null {
   if (evidence.exactPages.length !== evidence.sources.length) return null

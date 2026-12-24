@@ -1,4 +1,5 @@
 import "server-only"
+import { bindCapture } from "./neutral-admission-store"
 import { randomUUID } from "node:crypto"
 import { Prisma } from "@prisma/client"
 import { neutralPrisma } from "@/lib/fulfillment-runtime/neutral-db"
@@ -96,7 +97,7 @@ export const prismaNeutralReportRepository: NeutralReportRepository = {
   async readConfirmed(key) { const row = await findByBundleKey(key), reference = row && ref(row); if (!row?.bundleSha256 || !reference || row.status !== "PROMOTED") return null; try { return { write: await readNeutralBundle(reference.locator, row.bundleSha256), receipt: reference.receipt } } catch { await db.$executeRaw(Prisma.sql`UPDATE "ot_neutral_report_reservation" SET "status"='COMPROMISED',"incident_code"='PROMOTED_STORAGE_CORRUPTION',"reconciliation_code"='OPERATOR_INCIDENT_REQUIRED',"updated_at"=CURRENT_TIMESTAMP WHERE "id"=${row.id} AND "status"='PROMOTED'`).catch(()=>{}); return null } },
   async quarantine(key) { const row = await findByBundleKey(key); if (row) await db.$executeRaw(Prisma.sql`UPDATE "ot_neutral_report_reservation" SET "status"='QUARANTINED', "reconciliation_code"='CONTENT_OR_BINDING_AMBIGUOUS', "updated_at"=CURRENT_TIMESTAMP WHERE "order_id"=${row.orderId} AND "status" <> 'PROMOTED'`) },
 }
-export async function reserveNeutralCheckoutOrder(input: { orderId: string; propertyPin: string; dataEvidenceSha256: string; sourceContentSha256: string; officialRetrievedAt: string; officialOldestRetrievedAt:string; deadlineEvidenceSha256: string; deadlineIdentitySha256: string; deadlineRetrievedAt: string; admissionSha256: string },options:{db?:Db}={}) {
+export async function reserveNeutralCheckoutOrder(input: { capture?: import("./neutral-admission-capture").AdmissionCapture["payload"]; orderId: string; propertyPin: string; dataEvidenceSha256: string; sourceContentSha256: string; officialRetrievedAt: string; officialOldestRetrievedAt:string; deadlineEvidenceSha256: string; deadlineIdentitySha256: string; deadlineRetrievedAt: string; admissionSha256: string },options:{db?:Db}={}) {
   if (process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED !== "true") return { ok: false as const, blocker: "NEUTRAL_CHECKOUT_DISABLED" }
   const key = neutralOrderReservationKey(input.orderId)
   const digests = [input.dataEvidenceSha256,input.sourceContentSha256,input.deadlineEvidenceSha256,input.deadlineIdentitySha256,input.admissionSha256]
@@ -126,6 +127,7 @@ export async function reserveNeutralCheckoutOrder(input: { orderId: string; prop
         ON CONFLICT ("order_id") DO NOTHING RETURNING "id","order_id" AS "orderId","reservation_key" AS "reservationKey","property_fingerprint" AS "propertyFingerprint","status"::text AS "status","bundle_sha256" AS "bundleSha256","private_references" AS "privateReferences"`)
       const row = inserted[0] ?? (await tx.$queryRaw<Row[]>(Prisma.sql`SELECT "id","order_id" AS "orderId","reservation_key" AS "reservationKey","property_fingerprint" AS "propertyFingerprint","status"::text AS "status","bundle_sha256" AS "bundleSha256","private_references" AS "privateReferences" FROM "ot_neutral_report_reservation" WHERE "order_id"=${input.orderId} FOR UPDATE`))[0]
       if (!row || row.reservationKey!==key || row.propertyFingerprint!==propertyFingerprint || row.status!=="RESERVED") return { ok:false as const, blocker:"NEUTRAL_RESERVATION_CONFLICT" }
+      if(input.capture) await bindCapture(tx,row.id,input,input.capture)
       return { ok:true as const }
     })
   } catch (error) {

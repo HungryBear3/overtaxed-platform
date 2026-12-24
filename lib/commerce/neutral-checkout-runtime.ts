@@ -1,7 +1,10 @@
 import "server-only"
 import { createHash } from "node:crypto"
 
+import { captureAdmission, type AdmissionCapture, type PurchaseWindow } from "@/lib/fulfillment-runtime/neutral-admission-capture"
+import { loadNeutralOfficialCalendarRuntime } from "@/lib/fulfillment-runtime/neutral-deadline-gateway"
 export type NeutralCheckoutOfficialEvidence = {
+  capture: AdmissionCapture
   property: Record<string, unknown>
   dataEvidenceSha256: string
   sourceContentSha256: string
@@ -9,7 +12,7 @@ export type NeutralCheckoutOfficialEvidence = {
   officialOldestRetrievedAt: string
 }
 
-export async function loadNeutralCheckoutOfficialProperty(propertyPin: string): Promise<NeutralCheckoutOfficialEvidence | null> {
+export async function loadNeutralCheckoutOfficialProperty(propertyPin: string, window: PurchaseWindow): Promise<NeutralCheckoutOfficialEvidence | null> {
   const { readNeutralOfficialBytesRuntime } = await import("@/lib/fulfillment-runtime/neutral-raw-gateway")
   const official = await readNeutralOfficialBytesRuntime({ propertyPin })
   if (!official.ok) return null
@@ -17,7 +20,11 @@ export async function loadNeutralCheckoutOfficialProperty(propertyPin: string): 
   const now=Date.now(), oldest=Math.min(...retrieved), latest=Math.max(...retrieved)
   if (!retrieved.length || retrieved.some(value => !Number.isFinite(value) || value > now || now-value > 24*60*60*1000)) return null
   const sourceContentSha256=createHash("sha256").update(JSON.stringify(official.evidence.sources.map(s=>({datasetId:s.datasetId,url:s.url,contentSha256:s.contentSha256})).sort((a,b)=>a.url.localeCompare(b.url)))).digest("hex")
-  return { property: {
+  const calendar = await loadNeutralOfficialCalendarRuntime({subjectPin:propertyPin,subjectTownship:official.evidence.subject.township})
+  if (!calendar.ok) return null
+  const capture=captureAdmission(official.evidence,calendar.evidence,window)
+  if(!capture) return null
+  return { capture, property: {
     pin: official.evidence.subject.pin,
     class: official.evidence.subject.propertyClass,
     year: official.evidence.subject.taxYear,
@@ -43,7 +50,7 @@ export function neutralAdmissionSha256(input: unknown): string {
   return createHash("sha256").update(JSON.stringify(input)).digest("hex")
 }
 
-export async function reserveNeutralCheckout(input: { orderId: string; propertyPin: string; dataEvidenceSha256: string; sourceContentSha256: string; officialRetrievedAt: string; officialOldestRetrievedAt:string; deadlineEvidenceSha256: string; deadlineIdentitySha256: string; deadlineRetrievedAt: string; admissionSha256: string }) {
+export async function reserveNeutralCheckout(input: { capture: AdmissionCapture["payload"]; orderId: string; propertyPin: string; dataEvidenceSha256: string; sourceContentSha256: string; officialRetrievedAt: string; officialOldestRetrievedAt:string; deadlineEvidenceSha256: string; deadlineIdentitySha256: string; deadlineRetrievedAt: string; admissionSha256: string }) {
   const { reserveNeutralCheckoutOrder } = await import("@/lib/fulfillment-runtime/neutral-report-repository")
   return reserveNeutralCheckoutOrder(input)
 }

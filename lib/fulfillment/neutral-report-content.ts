@@ -18,6 +18,7 @@ import type { DeadlineAuthoritySnapshot, SourceRecord, SubjectRecord } from "@/l
 import type { NeutralReportCommercePolicy } from "@/lib/commerce/neutral-report-policy"
 import { resolveNeutralReportCommercePolicy } from "@/lib/commerce/neutral-report-policy"
 import { townshipKeyFromName } from "@/lib/deadlines/township-resolution"
+import { reopenAdmission, type AdmissionReader } from "@/lib/fulfillment-runtime/neutral-admission-capture"
 import { canonicalNeutralSourceOrder } from "@/lib/fulfillment-runtime/neutral-evidence-envelope"
 import { renderDeterministicTextPdf } from "@/lib/fulfillment/neutral-report-pdf"
 import { loadNeutralOfficialCalendarRuntime, verifyAndCopyNeutralDeadlineEvidence } from "@/lib/fulfillment-runtime/neutral-deadline-gateway"
@@ -351,7 +352,7 @@ async function reconcile(repo: Repository, key: string, receipt: Receipt, staged
 }
 
 /** Only trusted neutral-report constructor. Returns a durable immutable receipt. */
-export async function produceNeutralReport(input: { orderId: string; propertyPin: string; deadline?: number }, trustedRuntime?: { active: boolean; repository: NeutralReportRepository }): Promise<{ ok: true; receipt: Receipt } | { ok: false; blocker: string }> {
+export async function produceNeutralReport(input: { orderId: string; propertyPin: string; deadline?: number }, trustedRuntime?: { active: boolean; repository: NeutralReportRepository; admission?: AdmissionReader }): Promise<{ ok: true; receipt: Receipt } | { ok: false; blocker: string }> {
   const resolveRuntime = () => trustedRuntime ?? runtime()
   const first = resolveRuntime()
   if (!first.active) return { ok: false, blocker: "NEUTRAL_REPORT_INACTIVE" }
@@ -359,6 +360,9 @@ export async function produceNeutralReport(input: { orderId: string; propertyPin
   if (!input.orderId || input.orderId.length > 128 || !/^\d{14}$/.test(input.propertyPin)) return { ok: false, blocker: "NEUTRAL_INPUT_INVALID" }
   // Checkout integration must supply the server-authoritative order PIN. This
   // durable order-level reservation prevents one order from ever changing PIN.
+  const admission=trustedRuntime?.admission
+  if (admission && (admission.authority.orderId!==input.orderId || admission.authority.propertyPin!==input.propertyPin))
+    return {ok:false,blocker:"NEUTRAL_ADMISSION_MISMATCH"}
   const orderKey = neutralOrderReservationKey(input.orderId)
   let orderReservation: Outcome<string>
   try { orderReservation = await first.repository.reserveOrder(input.orderId, orderKey, input.propertyPin) } catch { orderReservation = { outcome: "UNKNOWN" } }
@@ -381,8 +385,13 @@ export async function produceNeutralReport(input: { orderId: string; propertyPin
     } catch { /* bounded below */ }
     await first.repository.quarantine(key).catch(() => {}); return { ok: false, blocker: "NEUTRAL_REPLAY_CONFLICT" }
   }
-  const raw = await readNeutralOfficialBytesRuntime({ propertyPin: input.propertyPin, deadline: input.deadline }); if (!raw.ok) return raw
-  const calendar = await loadNeutralOfficialCalendarRuntime({ subjectPin: raw.evidence.subject.pin, subjectTownship: raw.evidence.subject.township, deadline: input.deadline }); if (!calendar.ok) return calendar
+  const saved = admission ? await reopenAdmission(admission,input.orderId,input.propertyPin) : null
+  if (!saved && (admission || process.env.NODE_ENV !== "test")) return {ok:false,blocker:"NEUTRAL_ADMISSION_UNAVAILABLE"}
+  const raw = saved ? {ok:true as const,evidence:saved.raw} : await readNeutralOfficialBytesRuntime({propertyPin:input.propertyPin,deadline:input.deadline})
+  if(!raw.ok) return raw
+  const calendar = saved ? {ok:true as const,evidence:saved.calendar,evaluatedAt:new Date().toISOString()} :
+    await loadNeutralOfficialCalendarRuntime({subjectPin:raw.evidence.subject.pin,subjectTownship:raw.evidence.subject.township,deadline:input.deadline})
+  if(!calendar.ok) return calendar
   const pages = verifyAndCopyNeutralEvidence(raw.evidence), calendarBytes = verifyAndCopyNeutralDeadlineEvidence(calendar.evidence)
   if (!pages || !calendarBytes) return { ok: false, blocker: "NEUTRAL_EVIDENCE_MUTATED" }
   const formatted = formatNeutralReportContent({ orderId: input.orderId, orderPropertyPin: input.propertyPin, subject: raw.evidence.subject, subjectProration: raw.evidence.subjectProration, candidatePool: raw.evidence.candidatePool, assessedValues: raw.evidence.assessedValues, addresses: raw.evidence.addresses, deadline: calendar.evidence.deadline, sources: raw.evidence.sources, generatedAt: calendar.evaluatedAt, dataEvidenceSha256: raw.evidence.dataEvidenceSha256, deadlineEvidenceSha256: calendar.evidence.deadlineEvidenceSha256, dataEvidenceVersion: "ot-neutral-data-evidence/v1", deadlineEvidenceVersion: "ot-neutral-deadline-evidence/v1" })

@@ -53,9 +53,12 @@ const mockOfficial = jest.fn(async () => ({ property: {
   char_bldg_sf: 1200, char_yrblt: 1950, char_type_resd: "1 Story", mailed_tot: 30000,
 } }))
 jest.mock("@/lib/commerce/neutral-checkout-runtime", () => ({
-  loadNeutralCheckoutOfficialProperty: () => mockOfficial(),
+  loadNeutralCheckoutOfficialProperty: async () => ({...await mockOfficial(),capture:{
+    binding:{dataEvidenceSha256:"1".repeat(64),deadlineEvidenceSha256:"2".repeat(64),admissionSha256:"3".repeat(64)},
+    payload:{version:1,calendar:{at:"2026-11-06T18:00:00.000Z"},pages:[]},
+  }}),
   neutralDeadlineEvidence: () => ({}), neutralAdmissionSha256: () => "a".repeat(64),
-  reserveNeutralCheckout: () => mockReserve(), abandonNeutralCheckout: async () => false,
+  reserveNeutralCheckout: (input:unknown) => mockReserve(input), abandonNeutralCheckout: async () => false,
   intendNeutralCheckout: async () => "synthetic-attempt", observeNeutralCheckout: async () => true,
 }))
 
@@ -544,6 +547,9 @@ describe("POST /api/checkout/session server-authoritative OT contract reuse", ()
       expect(result.status).toBe(200)
       expect(mockReserve).toHaveBeenCalledTimes(1)
       expect(stripeModule.__create).toHaveBeenCalledTimes(1)
+      expect(mockReserve).toHaveBeenCalledWith(expect.objectContaining({
+        capture:expect.objectContaining({version:1}),admissionSha256:"3".repeat(64),deadlineEvidenceSha256:"2".repeat(64),
+      }))
       expect(Array.from(state.orders.values())[0].windowStatus).toBe(days < 0 ? "closed" : "open")
     } finally { process.env = prior; mockReserve.mockReset() }
   })

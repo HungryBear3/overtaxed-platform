@@ -551,7 +551,7 @@ export async function POST(req: NextRequest) {
       process.env.OT_NEUTRAL_REPORT_PRODUCTION_ENABLED !== "true" || process.env.OT_NEUTRAL_REPORT_ACTIVE !== "1" || !current.verifiedCalendar))) {
     return NextResponse.json({ code: "RECORDS_UNAVAILABLE", error: "We cannot confirm this report right now. Refresh checkout and try again. You have not been charged." }, {status: 409})
   }
-  let neutralEvidence: null | { dataEvidenceSha256: string; sourceContentSha256: string; officialRetrievedAt: string; officialOldestRetrievedAt:string; deadlineEvidenceSha256: string; deadlineIdentitySha256: string; deadlineRetrievedAt: string; admissionSha256: string } = null
+  let neutralEvidence: null | { capture: import("@/lib/fulfillment-runtime/neutral-admission-capture").AdmissionCapture["payload"]; dataEvidenceSha256: string; sourceContentSha256: string; officialRetrievedAt: string; officialOldestRetrievedAt:string; deadlineEvidenceSha256: string; deadlineIdentitySha256: string; deadlineRetrievedAt: string; admissionSha256: string } = null
   // Default-off alternative commerce authority. This does not sign or reuse the
   // strict merits policy: it admits only the owner-approved neutral records
   // report after independently proving property shape, current-year source
@@ -561,12 +561,17 @@ export async function POST(req: NextRequest) {
     snapshot = { ...snapshot, allowCheckout: false, policyVersion: null }
     let neutralProperty: Record<string, unknown> = {}
     if (current.windowEligible || dated) {
-      const { loadNeutralCheckoutOfficialProperty, neutralDeadlineEvidence, neutralAdmissionSha256 } = await import("@/lib/commerce/neutral-checkout-runtime")
-      const official = await loadNeutralCheckoutOfficialProperty(snapshot.pin)
+      const { loadNeutralCheckoutOfficialProperty, neutralDeadlineEvidence } = await import("@/lib/commerce/neutral-checkout-runtime")
+      const official = await loadNeutralCheckoutOfficialProperty(snapshot.pin,snapshot)
       const deadline = neutralDeadlineEvidence(snapshot)
-      if (official && deadline) {
+      if (official?.capture && deadline) {
         neutralProperty = official.property
-        neutralEvidence = { dataEvidenceSha256: official.dataEvidenceSha256, sourceContentSha256: official.sourceContentSha256, officialRetrievedAt: official.officialRetrievedAt, officialOldestRetrievedAt:official.officialOldestRetrievedAt, deadlineEvidenceSha256: deadline.sha256, deadlineIdentitySha256: deadline.identitySha256, deadlineRetrievedAt: deadline.retrievedAt, admissionSha256: neutralAdmissionSha256({ pin: snapshot.pin, policy: "ot-neutral-records-report/2026-09-15", data: official.dataEvidenceSha256, deadline: deadline.sha256 }) }
+        neutralEvidence = {
+          ...official.capture.binding, capture: official.capture.payload,
+          sourceContentSha256: official.sourceContentSha256, officialRetrievedAt: official.officialRetrievedAt,
+          officialOldestRetrievedAt: official.officialOldestRetrievedAt, deadlineIdentitySha256: deadline.identitySha256,
+          deadlineRetrievedAt: official.capture.payload.calendar.at,
+        }
       }
     }
     const neutral = evaluateNeutralCheckout({ property: neutralProperty, snapshot, verifiedRecordsWindow: dated })

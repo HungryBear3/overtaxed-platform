@@ -22,7 +22,7 @@ export type NeutralDeadlineRawEvidence = Readonly<{
  * Parse a captured official calendar body. Runtime is default-off because no
  * ambient fetch or caller-shaped deadline can enter this boundary.
  */
-function parseNeutralOfficialCalendar(input: {
+export function parseNeutralOfficialCalendar(input: {
   sourceBytes: Buffer
   retrievedAt: string
   evaluatedAt: string

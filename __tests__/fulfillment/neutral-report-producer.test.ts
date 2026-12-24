@@ -51,6 +51,58 @@ test.each([["2026-10-01", "closed"], ["2026-08-31", "upcoming"], ["2026-09-24", 
   } finally { process.env=prior }
 })
 
+import { loadNeutralCheckoutOfficialProperty } from "@/lib/commerce/neutral-checkout-runtime"
+import { produceNeutralReport as generate } from "@/lib/fulfillment/neutral-report-content"
+
+const checkoutWindow = {pin, townshipKey:"lake", status:"open", closeDate:"2026-09-24", sourceUrl:"https://www.cookcountyassessoril.gov/assessment-calendar-and-deadlines"}
+test("checkout seals exact bytes; delayed production never fetches a replacement",async()=>{
+  await withRuntimeFetch(async repository=>{
+    const checkout=await loadNeutralCheckoutOfficialProperty(pin,checkoutWindow)
+    expect(checkout?.capture).toBeTruthy()
+    if (!checkout?.capture) return
+    const orderId="ord_admitted"
+    const capture=checkout.capture
+    const authority={orderId,propertyPin:pin,reservationId:"reservation",...capture.binding}
+    const saved=JSON.stringify(capture.payload)
+    jest.advanceTimersByTime(60000)
+    const fetchAgain=jest.fn(async()=>{ throw Error("no reacquisition") })
+    globalThis.fetch=fetchAgain
+    const runtime={active:true,repository,admission:{authority,read:async()=>saved}}
+    const result=await generate({orderId,propertyPin:pin},runtime)
+    expect(result).toMatchObject({ok:true,receipt:{dataEvidenceSha256:authority.dataEvidenceSha256,deadlineEvidenceSha256:authority.deadlineEvidenceSha256}})
+    expect(fetchAgain).not.toHaveBeenCalled()
+    if(result.ok){
+      const stored=repository.confirmed.get(result.receipt.key)!.write
+      expect(JSON.parse(stored.manifestJson).generatedAt).toBe("2026-09-15T15:01:00.000Z")
+      expect(stored.deadline).toMatchObject({retrievedAt:"2026-09-15T15:00:00.000Z"})
+    }
+  })
+})
+test.each(["foreign", "corrupt", "missing", "stale", "wrong digest", "extra page"])("no replacement fetch or write for %s admission",async kind=>{
+  await withRuntimeFetch(async repository=>{
+    const capture=(await loadNeutralCheckoutOfficialProperty(pin,checkoutWindow))!.capture!
+    const orderId="ord_bad"
+    const authority={orderId,propertyPin:pin,reservationId:"reservation",...capture.binding}
+    const payload=JSON.parse(JSON.stringify(capture.payload))
+    if(kind==="foreign") authority.orderId="other"
+    if(kind==="wrong digest") authority.admissionSha256="b".repeat(64)
+    if(kind==="corrupt") payload.pages[0].bytes="W10="
+    if(kind==="extra page") payload.pages.push(payload.pages[0])
+    if(kind==="stale") jest.advanceTimersByTime(86400001)
+    const fetchAgain=jest.fn(async()=>{ throw Error("no reacquisition") })
+    globalThis.fetch=fetchAgain
+    const result=await generate({orderId,propertyPin:pin},{active:true,repository,admission:{authority,read:async()=>kind==="missing"?null:JSON.stringify(payload)}})
+    expect(result.ok).toBe(false)
+    expect(repository.confirmed.size).toBe(0)
+    expect(fetchAgain).not.toHaveBeenCalled()
+  })
+})
+test("a different township cannot supply checkout calendar evidence", async()=>{
+  await withRuntimeFetch(async()=>{
+    expect(await loadNeutralCheckoutOfficialProperty(pin,{...checkoutWindow,townshipKey:"evanston"})).toBeNull()
+  })
+})
+
 test("production reserve accepts the real producer key only for that parcel", async () => {
   await withRuntimeFetch(async () => {
     const orderId = "ord_key_parity"
