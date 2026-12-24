@@ -342,13 +342,72 @@ function verifyWrite(write: Write, expected: Receipt): boolean {
   return manifest.dataEvidenceSha256 === expected.dataEvidenceSha256 && manifest.deadlineEvidenceSha256 === expected.deadlineEvidenceSha256 && dataDigest === expected.dataEvidenceSha256 && deadlineDigest === expected.deadlineEvidenceSha256 && write.dataPages.every(page => (page.receipt as { contentSha256?: string }).contentSha256 === neutralReportDigest(page.bytes))
 }
 function receiptFor(key: string, manifest: NeutralReportManifest, pdf: Buffer, csv: Buffer): Receipt { return Object.freeze({ key, manifestSha256: neutralReportDigest(JSON.stringify(manifest)), pdfSha256: neutralReportDigest(pdf), csvSha256: neutralReportDigest(csv), dataEvidenceSha256: manifest.dataEvidenceSha256, deadlineEvidenceSha256: manifest.deadlineEvidenceSha256 }) }
+function isStorageMismatch(error: unknown): boolean { return error instanceof Error && error.message === "NEUTRAL_STORAGE_MISMATCH" }
 async function reconcile(repo: Repository, key: string, receipt: Receipt, staged: boolean): Promise<Receipt | null> {
   try {
-    if (staged) { const found = await repo.readStaged(key); if (found && verifyWrite(found, receipt)) return receipt }
-    else { const found = await repo.readConfirmed(key); if (found && canonicalJson(found.receipt) === canonicalJson(receipt) && verifyWrite(found.write, found.receipt)) return Object.freeze({ ...found.receipt }) }
-  } catch { /* bounded below */ }
+    const found = staged ? await repo.readStaged(key) : null
+    if (found) { if (verifyWrite(found, receipt)) return receipt }
+    else {
+      // A duplicate delivery may already have promoted this exact receipt.
+      const confirmed = await repo.readConfirmed(key)
+      if (confirmed && canonicalJson(confirmed.receipt) === canonicalJson(receipt) && verifyWrite(confirmed.write, confirmed.receipt)) return Object.freeze({ ...confirmed.receipt })
+      if (!staged && !confirmed) {
+        // Promotion did not commit. An intact staged bundle stays resumable.
+        const pending = await repo.readStaged(key)
+        if (pending && verifyWrite(pending, receipt)) return null
+      }
+    }
+  } catch (error) {
+    // An unavailable read proves nothing about the content: refuse, but let a retry resume.
+    if (!isStorageMismatch(error)) return null
+  }
   try { await repo.quarantine(key) } catch { /* best effort */ }
   return null
+}
+
+type ProduceResult = { ok: true; receipt: Receipt } | { ok: false; blocker: string }
+async function promoteVerified(repo: Repository, key: string, receipt: Receipt): Promise<ProduceResult> {
+  let promoted: Outcome<Receipt>; try { promoted = await repo.promote(key, receipt) } catch { promoted = { outcome: "UNKNOWN" } }
+  if (promoted.outcome === "CONFLICT") { await repo.quarantine(key).catch(() => {}); return { ok: false, blocker: "NEUTRAL_PROMOTE_CONFLICT" } }
+  if (promoted.outcome === "CONFIRMED" && canonicalJson(promoted.value) === canonicalJson(receipt)) return { ok: true, receipt: promoted.value }
+  const confirmed = await reconcile(repo, key, receipt, false)
+  return confirmed ? { ok: true, receipt: confirmed } : { ok: false, blocker: "NEUTRAL_PROMOTE_UNKNOWN" }
+}
+/** Returns the promoted receipt, or resumes promotion of the order's own staged bundle. Never regenerates. */
+async function replayDurableReceipt(repo: Repository, key: string, receipt: Receipt, input: { orderId: string; propertyPin: string }, admission: AdmissionReader | undefined, stillActive: () => boolean): Promise<ProduceResult> {
+  const boundToOrder = (write: Write) => {
+    if (!verifyWrite(write, receipt)) return false
+    const manifest = JSON.parse(write.manifestJson) as NeutralReportManifest
+    return manifest.orderId === input.orderId && manifest.subjectPin === input.propertyPin && manifest.commercePolicyVersion === NEUTRAL_REPORT_COMMERCE_POLICY.version
+  }
+  const readPromoted = async (): Promise<{ found: boolean; receipt: Receipt | null }> => {
+    const existing = await repo.readConfirmed(key)
+    const valid = existing && canonicalJson(existing.receipt) === canonicalJson(receipt) && boundToOrder(existing.write)
+    return { found: existing !== null, receipt: valid ? Object.freeze({ ...existing.receipt }) : null }
+  }
+  try {
+    const existing = await readPromoted()
+    if (existing.receipt) return { ok: true, receipt: existing.receipt }
+    if (!existing.found) {
+      const staged = await repo.readStaged(key)
+      if (staged) {
+        if (!admission && process.env.NODE_ENV !== "test") return { ok: false, blocker: "NEUTRAL_ADMISSION_UNAVAILABLE" }
+        const evidenceMatches = !admission || (receipt.dataEvidenceSha256 === admission.authority.dataEvidenceSha256 && receipt.deadlineEvidenceSha256 === admission.authority.deadlineEvidenceSha256)
+        if (evidenceMatches && boundToOrder(staged)) {
+          if (!stillActive()) return { ok: false, blocker: "NEUTRAL_REPORT_INACTIVE" }
+          return await promoteVerified(repo, key, receipt)
+        }
+      } else {
+        // Another delivery may have promoted between the two reads.
+        const raced = await readPromoted()
+        if (raced.receipt) return { ok: true, receipt: raced.receipt }
+      }
+    }
+  } catch (error) {
+    if (!isStorageMismatch(error)) return { ok: false, blocker: "NEUTRAL_STAGE_UNKNOWN" }
+  }
+  await repo.quarantine(key).catch(() => {})
+  return { ok: false, blocker: "NEUTRAL_REPLAY_CONFLICT" }
 }
 
 /** Only trusted neutral-report constructor. Returns a durable immutable receipt. */
@@ -375,16 +434,8 @@ export async function produceNeutralReport(input: { orderId: string; propertyPin
   let reservation: Outcome<Receipt | null>
   try { reservation = await first.repository.reserve(input.orderId, key) } catch { return { ok: false, blocker: "NEUTRAL_RESERVATION_UNKNOWN" } }
   if (reservation.outcome !== "CONFIRMED") return { ok: false, blocker: reservation.outcome === "CONFLICT" ? "NEUTRAL_RESERVATION_CONFLICT" : "NEUTRAL_RESERVATION_UNKNOWN" }
-  if (reservation.value) {
-    try {
-      const existing = await first.repository.readConfirmed(key)
-      if (existing && canonicalJson(existing.receipt) === canonicalJson(reservation.value) && verifyWrite(existing.write, existing.receipt)) {
-        const manifest = JSON.parse(existing.write.manifestJson) as NeutralReportManifest
-        if (manifest.orderId === input.orderId && manifest.subjectPin === input.propertyPin && manifest.commercePolicyVersion === NEUTRAL_REPORT_COMMERCE_POLICY.version) return { ok: true, receipt: Object.freeze({ ...existing.receipt }) }
-      }
-    } catch { /* bounded below */ }
-    await first.repository.quarantine(key).catch(() => {}); return { ok: false, blocker: "NEUTRAL_REPLAY_CONFLICT" }
-  }
+  const stillActive = () => { const current = resolveRuntime(); return current.active && current.repository === first.repository }
+  if (reservation.value) return replayDurableReceipt(first.repository, key, reservation.value, input, admission, stillActive)
   const saved = admission ? await reopenAdmission(admission,input.orderId,input.propertyPin) : null
   if (!saved && (admission || process.env.NODE_ENV !== "test")) return {ok:false,blocker:"NEUTRAL_ADMISSION_UNAVAILABLE"}
   const raw = saved ? {ok:true as const,evidence:saved.raw} : await readNeutralOfficialBytesRuntime({propertyPin:input.propertyPin,deadline:input.deadline})
@@ -402,13 +453,16 @@ export async function produceNeutralReport(input: { orderId: string; propertyPin
   if (!verifyWrite(write, receipt)) return { ok: false, blocker: "NEUTRAL_BUNDLE_INVALID" }
   const beforeStage = resolveRuntime(); if (!beforeStage.active || beforeStage.repository !== first.repository) return { ok: false, blocker: "NEUTRAL_REPORT_INACTIVE" }
   let staged: Outcome; try { staged = await first.repository.stage(key, write) } catch { staged = { outcome: "UNKNOWN" } }
-  if (staged.outcome === "CONFLICT") { await first.repository.quarantine(key).catch(() => {}); return { ok: false, blocker: "NEUTRAL_STAGE_CONFLICT" } }
+  if (staged.outcome === "CONFLICT") {
+    // This invocation staged nothing. Any durable bundle belongs to another
+    // delivery of the same order: verify and resume it, never quarantine it blindly.
+    let current: Outcome<Receipt | null>
+    try { current = await first.repository.reserve(input.orderId, key) } catch { current = { outcome: "UNKNOWN" } }
+    if (current.outcome === "CONFIRMED" && current.value) return replayDurableReceipt(first.repository, key, current.value, input, admission, stillActive)
+    return { ok: false, blocker: current.outcome === "UNKNOWN" ? "NEUTRAL_STAGE_UNKNOWN" : "NEUTRAL_STAGE_CONFLICT" }
+  }
   if (staged.outcome === "UNKNOWN" && !(await reconcile(first.repository, key, receipt, true))) return { ok: false, blocker: "NEUTRAL_STAGE_UNKNOWN" }
   if (!(await reconcile(first.repository, key, receipt, true))) return { ok: false, blocker: "NEUTRAL_STAGE_VERIFY_FAILED" }
   const beforePromote = resolveRuntime(); if (!beforePromote.active || beforePromote.repository !== first.repository) { await first.repository.quarantine(key).catch(() => {}); return { ok: false, blocker: "NEUTRAL_REPORT_INACTIVE" } }
-  let promoted: Outcome<Receipt>; try { promoted = await first.repository.promote(key, receipt) } catch { promoted = { outcome: "UNKNOWN" } }
-  if (promoted.outcome === "CONFLICT") { await first.repository.quarantine(key).catch(() => {}); return { ok: false, blocker: "NEUTRAL_PROMOTE_CONFLICT" } }
-  if (promoted.outcome === "CONFIRMED" && canonicalJson(promoted.value) === canonicalJson(receipt)) return { ok: true, receipt: promoted.value }
-  const confirmed = await reconcile(first.repository, key, receipt, false)
-  return confirmed ? { ok: true, receipt: confirmed } : { ok: false, blocker: "NEUTRAL_PROMOTE_UNKNOWN" }
+  return promoteVerified(first.repository, key, receipt)
 }

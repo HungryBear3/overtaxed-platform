@@ -9,7 +9,7 @@ import { neutralReportDigest, type NeutralReportReceipt, type NeutralReportRepos
 import { prepareNeutralBundle, readNeutralBundle, writePreparedNeutralBundle } from "@/lib/fulfillment-runtime/neutral-report-storage"
 import { inNeutralTransaction,type NeutralDbExecutor } from "@/lib/fulfillment-runtime/neutral-db-executor"
 
-type Row = { id: string; orderId: string; reservationKey: string; propertyFingerprint: string; propertyPin?:string; status: string; bundleSha256: string | null; privateReferences: unknown; sourceContentSha256?: string; deadlineIdentitySha256?: string; admissionSha256?: string; dataEvidenceSha256?: string; deadlineEvidenceSha256?: string }
+type Row = { id: string; orderId: string; reservationKey: string; propertyFingerprint: string; propertyPin?:string; status: string; bundleSha256: string | null; manifestSha256?: string | null; pdfSha256?: string | null; csvSha256?: string | null; privateReferences: unknown; sourceContentSha256?: string; deadlineIdentitySha256?: string; admissionSha256?: string; dataEvidenceSha256?: string; deadlineEvidenceSha256?: string }
 type Db = NeutralDbExecutor
 const db = new Proxy({} as Db,{get(_t,key){const value=(neutralPrisma() as any)[key];return typeof value==="function"?value.bind(neutralPrisma()):value}})
 const fingerprint = (pin: string) => neutralReportDigest(`ot-neutral-property/v1\0${pin}`)
@@ -17,6 +17,17 @@ const ref = (row: Row): { locator: string; receipt: NeutralReportReceipt } | nul
   if (!row.privateReferences || typeof row.privateReferences !== "object") return null
   const value = row.privateReferences as { locator?: unknown; receipt?: unknown }
   return typeof value.locator === "string" && value.receipt && typeof value.receipt === "object" ? { locator: value.locator, receipt: value.receipt as NeutralReportReceipt } : null
+}
+const RECEIPT_FIELDS = ["key","manifestSha256","pdfSha256","csvSha256","dataEvidenceSha256","deadlineEvidenceSha256"] as const
+// jsonb does not preserve key order, so receipts are compared field by field.
+const sameReceipt = (a: NeutralReportReceipt, b: NeutralReportReceipt) => Object.keys(a).length===RECEIPT_FIELDS.length && Object.keys(b).length===RECEIPT_FIELDS.length && RECEIPT_FIELDS.every(field => typeof a[field]==="string" && a[field]===b[field])
+/** A staged receipt is usable only if it matches the row's artifact, evidence and admission digests. */
+function boundStagedReceipt(row: Row, key: string): NeutralReportReceipt | null {
+  const receipt = ref(row)?.receipt
+  if (!receipt || !row.bundleSha256 || !row.manifestSha256 || !row.pdfSha256 || !row.csvSha256 || !row.dataEvidenceSha256 || !row.deadlineEvidenceSha256) return null
+  const bound: NeutralReportReceipt = { key, manifestSha256: row.manifestSha256, pdfSha256: row.pdfSha256, csvSha256: row.csvSha256, dataEvidenceSha256: row.dataEvidenceSha256, deadlineEvidenceSha256: row.deadlineEvidenceSha256 }
+  const admission = neutralReportDigest(JSON.stringify({pin:row.propertyPin,policy:NEUTRAL_REPORT_COMMERCE_POLICY.version,data:bound.dataEvidenceSha256,deadline:bound.deadlineEvidenceSha256}))
+  return row.admissionSha256===admission && sameReceipt(receipt,bound) ? bound : null
 }
 async function byReservation(key: string): Promise<Row | null> {
   const rows = await db.$queryRaw<Row[]>(Prisma.sql`SELECT "id", "order_id" AS "orderId", "reservation_key" AS "reservationKey", "property_fingerprint" AS "propertyFingerprint", "status"::text AS "status", "bundle_sha256" AS "bundleSha256", "private_references" AS "privateReferences" FROM "ot_neutral_report_reservation" WHERE "reservation_key"=${key} LIMIT 1`)
@@ -33,12 +44,16 @@ export const prismaNeutralReportRepository: NeutralReportRepository = {
   },
   async readOrderBinding(key) { const row = await byReservation(key); if (!row) return null; const rows = await db.$queryRaw<Array<{ propertyPin: string | null }>>(Prisma.sql`SELECT "propertyPin" FROM "ot_neutral_runtime_order" WHERE "id"=${row.orderId} LIMIT 1`); const pin = normalizePIN(rows[0]?.propertyPin ?? ""); return /^\d{14}$/.test(pin) ? pin : null },
   async reserve(orderId, key) {
-    const rows = await db.$queryRaw<Row[]>(Prisma.sql`SELECT r."id", r."order_id" AS "orderId", r."reservation_key" AS "reservationKey", r."property_fingerprint" AS "propertyFingerprint", o."propertyPin", r."status"::text AS "status", r."bundle_sha256" AS "bundleSha256", r."private_references" AS "privateReferences" FROM "ot_neutral_report_reservation" r JOIN "ot_neutral_runtime_order" o ON o."id"=r."order_id" WHERE r."order_id"=${orderId} LIMIT 1`)
+    const rows = await db.$queryRaw<Row[]>(Prisma.sql`SELECT r."id", r."order_id" AS "orderId", r."reservation_key" AS "reservationKey", r."property_fingerprint" AS "propertyFingerprint", o."propertyPin", r."status"::text AS "status", r."bundle_sha256" AS "bundleSha256", r."manifest_sha256" AS "manifestSha256", r."pdf_sha256" AS "pdfSha256", r."csv_sha256" AS "csvSha256", r."admission_sha256" AS "admissionSha256", r."data_evidence_sha256" AS "dataEvidenceSha256", r."deadline_evidence_sha256" AS "deadlineEvidenceSha256", r."private_references" AS "privateReferences" FROM "ot_neutral_report_reservation" r JOIN "ot_neutral_runtime_order" o ON o."id"=r."order_id" WHERE r."order_id"=${orderId} LIMIT 1`)
     if (!rows[0]) return {outcome:"UNKNOWN"}
     if (!rows[0].propertyPin || !/^\d{14}$/.test(rows[0].propertyPin)) return {outcome:"CONFLICT"}
     const expectedKey = neutralBundleKey(orderId, rows[0].propertyPin, NEUTRAL_REPORT_COMMERCE_POLICY.version)
     if (key!==expectedKey || rows[0].reservationKey!==neutralOrderReservationKey(orderId) || !["RESERVED","STAGED","PROMOTED"].includes(rows[0].status)) return {outcome:"CONFLICT"}
-    const value = rows[0]?.status === "PROMOTED" ? ref(rows[0]) : null
+    if (rows[0].status === "STAGED") {
+      const staged = boundStagedReceipt(rows[0], key)
+      return staged ? { outcome: "CONFIRMED", value: staged } : { outcome: "CONFLICT" }
+    }
+    const value = rows[0].status === "PROMOTED" ? ref(rows[0]) : null
     return { outcome: "CONFIRMED", value: value?.receipt ?? null }
   },
   async stage(_key, write) {
@@ -90,8 +105,8 @@ export const prismaNeutralReportRepository: NeutralReportRepository = {
   async readStaged(key) { const row = await findByBundleKey(key); const reference = row && ref(row); return row?.bundleSha256 && reference && row.status === "STAGED" ? readNeutralBundle(reference.locator, row.bundleSha256) : null },
   async promote(key, receipt) {
     const row = await findByBundleKey(key), reference = row && ref(row)
-    if (!row || !reference || JSON.stringify(reference.receipt) !== JSON.stringify(receipt)) return { outcome: "CONFLICT" }
-    const count = await db.$executeRaw(Prisma.sql`UPDATE "ot_neutral_report_reservation" SET "status"='PROMOTED', "promoted_at"=CURRENT_TIMESTAMP, "updated_at"=CURRENT_TIMESTAMP WHERE "order_id"=${row.orderId} AND "status"='STAGED'`)
+    if (!row?.bundleSha256 || !reference || !sameReceipt(reference.receipt, receipt)) return { outcome: "CONFLICT" }
+    const count = await db.$executeRaw(Prisma.sql`UPDATE "ot_neutral_report_reservation" SET "status"='PROMOTED', "promoted_at"=CURRENT_TIMESTAMP, "updated_at"=CURRENT_TIMESTAMP WHERE "order_id"=${row.orderId} AND "bundle_sha256"=${row.bundleSha256} AND "status"='STAGED'`)
     return count === 1 || row.status === "PROMOTED" ? { outcome: "CONFIRMED", value: receipt } : { outcome: "UNKNOWN" }
   },
   async readConfirmed(key) { const row = await findByBundleKey(key), reference = row && ref(row); if (!row?.bundleSha256 || !reference || row.status !== "PROMOTED") return null; try { return { write: await readNeutralBundle(reference.locator, row.bundleSha256), receipt: reference.receipt } } catch { await db.$executeRaw(Prisma.sql`UPDATE "ot_neutral_report_reservation" SET "status"='COMPROMISED',"incident_code"='PROMOTED_STORAGE_CORRUPTION',"reconciliation_code"='OPERATOR_INCIDENT_REQUIRED',"updated_at"=CURRENT_TIMESTAMP WHERE "id"=${row.id} AND "status"='PROMOTED'`).catch(()=>{}); return null } },

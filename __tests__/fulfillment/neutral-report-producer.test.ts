@@ -4,10 +4,10 @@ import { TOWNSHIPS } from "@/lib/townships"
 import { produceNeutralReport } from "@/lib/fulfillment-runtime/neutral-report-producer"
 import { installNeutralTestRuntime, TestNeutralRepository } from "@/test-support/neutral-report-runtime"
 
-import { neutralOrderReservationKey } from "@/lib/commerce/neutral-report-policy"
+import { NEUTRAL_REPORT_COMMERCE_POLICY, neutralBundleKey, neutralOrderReservationKey } from "@/lib/commerce/neutral-report-policy"
 import { prismaNeutralReportRepository } from "@/lib/fulfillment-runtime/neutral-report-repository"
-const mockRows = jest.fn()
-jest.mock("@/lib/fulfillment-runtime/neutral-db", () => ({neutralPrisma: () => ({$queryRaw:mockRows})}))
+const mockRows = jest.fn(), mockExecute = jest.fn()
+jest.mock("@/lib/fulfillment-runtime/neutral-db", () => ({neutralPrisma: () => ({$queryRaw:mockRows,$executeRaw:mockExecute})}))
 
 const pin = "14000000000000", other = "14000000000001"
 const field = (label: string, key: string) => `<div><span class="label-a">${label}</span><div class="field--name-field-${key}"><time datetime="2026-09-${key === "last-file-date" ? "24" : "01"}T12:00:00Z">9/${key === "last-file-date" ? "24" : "01"}/2026</time></div></div>`
@@ -52,7 +52,7 @@ test.each([["2026-10-01", "closed"], ["2026-08-31", "upcoming"], ["2026-09-24", 
 })
 
 import { loadNeutralCheckoutOfficialProperty } from "@/lib/commerce/neutral-checkout-runtime"
-import { produceNeutralReport as generate } from "@/lib/fulfillment/neutral-report-content"
+import { neutralReportDigest, produceNeutralReport as generate, type NeutralReportReceipt, type NeutralReportRepository, type NeutralReportWrite } from "@/lib/fulfillment/neutral-report-content"
 
 const checkoutWindow = {pin, townshipKey:"lake", status:"open", closeDate:"2026-09-24", sourceUrl:"https://www.cookcountyassessoril.gov/assessment-calendar-and-deadlines"}
 test("checkout seals exact bytes; delayed production never fetches a replacement",async()=>{
@@ -97,6 +97,123 @@ test.each(["foreign", "corrupt", "missing", "stale", "wrong digest", "extra page
     expect(fetchAgain).not.toHaveBeenCalled()
   })
 })
+// Models the durable reservation row shared by separate producer invocations.
+function durableReservation() {
+  const state: { status: "RESERVED" | "STAGED" | "PROMOTED" | "QUARANTINED"; write: NeutralReportWrite | null; receipt: NeutralReportReceipt | null; stages: number } = { status: "RESERVED", write: null, receipt: null, stages: 0 }
+  const repository: NeutralReportRepository = {
+    reserveOrder: async (_orderId, _key, propertyPin) => state.status === "QUARANTINED" ? { outcome: "CONFLICT" } : { outcome: "CONFIRMED", value: propertyPin },
+    readOrderBinding: async () => pin,
+    reserve: async () => state.status === "QUARANTINED" ? { outcome: "CONFLICT" } : { outcome: "CONFIRMED", value: state.receipt },
+    stage: async (key, write) => {
+      if (state.status !== "RESERVED") return { outcome: "CONFLICT" }
+      const manifest = JSON.parse(write.manifestJson)
+      state.write = write
+      state.receipt = { key, manifestSha256: neutralReportDigest(write.manifestJson), pdfSha256: neutralReportDigest(write.pdf), csvSha256: neutralReportDigest(write.csv), dataEvidenceSha256: manifest.dataEvidenceSha256, deadlineEvidenceSha256: manifest.deadlineEvidenceSha256 }
+      state.status = "STAGED"; state.stages++
+      return { outcome: "CONFIRMED", value: undefined as never }
+    },
+    readStaged: async () => state.status === "STAGED" ? state.write : null,
+    promote: async (_key, receipt) => {
+      if (state.status !== "STAGED" && state.status !== "PROMOTED") return { outcome: "UNKNOWN" }
+      state.status = "PROMOTED"
+      return { outcome: "CONFIRMED", value: receipt }
+    },
+    readConfirmed: async () => state.status === "PROMOTED" && state.write && state.receipt ? { write: state.write, receipt: state.receipt } : null,
+    quarantine: async () => { if (state.status !== "PROMOTED") state.status = "QUARANTINED" },
+  }
+  return { state, repository }
+}
+async function admittedOrder(orderId: string) {
+  const capture=(await loadNeutralCheckoutOfficialProperty(pin,checkoutWindow))!.capture!
+  const authority={orderId,propertyPin:pin,reservationId:"reservation",...capture.binding}
+  const saved=JSON.stringify(capture.payload)
+  ;(globalThis as any).fetch=jest.fn(async()=>{ throw Error("no reacquisition") })
+  return {authority,read:async()=>saved}
+}
+// Runs an invocation until its bundle is staged, then holds it before promotion.
+async function holdBeforePromote(orderId: string, repository: NeutralReportRepository, admission: Awaited<ReturnType<typeof admittedOrder>>) {
+  let reached!: () => void, release!: () => void
+  const atPromote=new Promise<void>(resolve=>{ reached=resolve }), gate=new Promise<void>(resolve=>{ release=resolve })
+  const held: NeutralReportRepository={...repository,promote:async(key,receipt)=>{ reached(); await gate; return repository.promote(key,receipt) }}
+  const result=generate({orderId,propertyPin:pin},{active:true,repository:held,admission})
+  await atPromote
+  return {result,release}
+}
+
+test("a retry after a crash between stage and promote promotes the staged receipt",async()=>{
+  await withRuntimeFetch(async()=>{
+    const orderId="ord_crash_after_stage", {state,repository}=durableReservation(), admission=await admittedOrder(orderId)
+    await holdBeforePromote(orderId,repository,admission) // never released: the first process is gone
+    expect(state.status).toBe("STAGED")
+    const receipt=state.receipt
+    jest.advanceTimersByTime(60000)
+    await expect(generate({orderId,propertyPin:pin},{active:true,repository,admission})).resolves.toEqual({ok:true,receipt})
+    expect(state).toMatchObject({status:"PROMOTED",stages:1})
+  })
+})
+
+test("a duplicate delivery that loses the stage race converges on the winner's receipt",async()=>{
+  await withRuntimeFetch(async()=>{
+    const orderId="ord_duplicate_delivery", {state,repository}=durableReservation(), admission=await admittedOrder(orderId)
+    const winner=await holdBeforePromote(orderId,repository,admission)
+    const receipt=state.receipt
+    jest.advanceTimersByTime(60000)
+    // The duplicate read the reservation before the winner staged.
+    let reads=0
+    const stage=jest.fn(repository.stage)
+    const duplicate: NeutralReportRepository={...repository,stage,reserve:async(id,key)=>reads++===0?{outcome:"CONFIRMED",value:null}:repository.reserve(id,key)}
+    await expect(generate({orderId,propertyPin:pin},{active:true,repository:duplicate,admission})).resolves.toEqual({ok:true,receipt})
+    expect(stage).toHaveBeenCalledTimes(1)
+    winner.release()
+    await expect(winner.result).resolves.toEqual({ok:true,receipt})
+    expect(state).toMatchObject({status:"PROMOTED",stages:1})
+  })
+})
+
+test.each(["bytes","data evidence","deadline evidence"])("a staged bundle with mismatched %s is never promoted",async kind=>{
+  await withRuntimeFetch(async()=>{
+    const orderId="ord_bad_stage", {state,repository}=durableReservation(), admission=await admittedOrder(orderId)
+    await holdBeforePromote(orderId,repository,admission)
+    if(kind==="bytes") state.write={...state.write!,csv:Buffer.from("tampered")}
+    if(kind==="data evidence") admission.authority.dataEvidenceSha256="b".repeat(64)
+    if(kind==="deadline evidence") admission.authority.deadlineEvidenceSha256="b".repeat(64)
+    await expect(generate({orderId,propertyPin:pin},{active:true,repository,admission})).resolves.toEqual({ok:false,blocker:"NEUTRAL_REPLAY_CONFLICT"})
+    expect(state.status).toBe("QUARANTINED")
+  })
+})
+
+test("temporary interruptions leave the staged order resumable",async()=>{
+  await withRuntimeFetch(async()=>{
+    const orderId="ord_transient", {state,repository}=durableReservation(), admission=await admittedOrder(orderId)
+    const failedPromote: NeutralReportRepository={...repository,promote:async()=>{ throw Error("connection lost") }}
+    await expect(generate({orderId,propertyPin:pin},{active:true,repository:failedPromote,admission})).resolves.toEqual({ok:false,blocker:"NEUTRAL_PROMOTE_UNKNOWN"})
+    expect(state.status).toBe("STAGED")
+    const unreadable: NeutralReportRepository={...repository,readStaged:async()=>{ throw Error("NEUTRAL_STORAGE_UNAVAILABLE") }}
+    await expect(generate({orderId,propertyPin:pin},{active:true,repository:unreadable,admission})).resolves.toEqual({ok:false,blocker:"NEUTRAL_STAGE_UNKNOWN"})
+    expect(state.status).toBe("STAGED")
+    await expect(generate({orderId,propertyPin:pin},{active:true,repository,admission})).resolves.toEqual({ok:true,receipt:state.receipt})
+  })
+})
+
+test("production repository exposes only a column-bound staged receipt and promotes it despite jsonb key order",async()=>{
+  const orderId="ord_staged_row", key=neutralBundleKey(orderId,pin,NEUTRAL_REPORT_COMMERCE_POLICY.version)
+  const receipt={key,manifestSha256:"1".repeat(64),pdfSha256:"2".repeat(64),csvSha256:"3".repeat(64),dataEvidenceSha256:"4".repeat(64),deadlineEvidenceSha256:"5".repeat(64)}
+  // PostgreSQL jsonb returns shorter keys first, not insertion order.
+  const stored={key,csvSha256:receipt.csvSha256,pdfSha256:receipt.pdfSha256,manifestSha256:receipt.manifestSha256,dataEvidenceSha256:receipt.dataEvidenceSha256,deadlineEvidenceSha256:receipt.deadlineEvidenceSha256}
+  const row={id:"reservation",orderId,propertyPin:pin,reservationKey:neutralOrderReservationKey(orderId),status:"STAGED",bundleSha256:"6".repeat(64),manifestSha256:receipt.manifestSha256,pdfSha256:receipt.pdfSha256,csvSha256:receipt.csvSha256,dataEvidenceSha256:receipt.dataEvidenceSha256,deadlineEvidenceSha256:receipt.deadlineEvidenceSha256,admissionSha256:neutralReportDigest(JSON.stringify({pin,policy:NEUTRAL_REPORT_COMMERCE_POLICY.version,data:receipt.dataEvidenceSha256,deadline:receipt.deadlineEvidenceSha256})),privateReferences:{locator:"private",receipt:stored}}
+  mockRows.mockResolvedValueOnce([row])
+  await expect(prismaNeutralReportRepository.reserve(orderId,key)).resolves.toEqual({outcome:"CONFIRMED",value:receipt})
+  for(const changed of [{pdfSha256:"a".repeat(64)},{dataEvidenceSha256:"a".repeat(64)},{admissionSha256:"a".repeat(64)},{privateReferences:null}]) {
+    mockRows.mockResolvedValueOnce([{...row,...changed}])
+    await expect(prismaNeutralReportRepository.reserve(orderId,key)).resolves.toEqual({outcome:"CONFLICT"})
+  }
+  mockRows.mockResolvedValueOnce([row]); mockExecute.mockResolvedValueOnce(1)
+  await expect(prismaNeutralReportRepository.promote(key,receipt)).resolves.toEqual({outcome:"CONFIRMED",value:receipt})
+  mockRows.mockResolvedValueOnce([row])
+  await expect(prismaNeutralReportRepository.promote(key,{...receipt,pdfSha256:"a".repeat(64)})).resolves.toEqual({outcome:"CONFLICT"})
+  expect(mockExecute).toHaveBeenCalledTimes(1)
+})
+
 test("a different township cannot supply checkout calendar evidence", async()=>{
   await withRuntimeFetch(async()=>{
     expect(await loadNeutralCheckoutOfficialProperty(pin,{...checkoutWindow,townshipKey:"evanston"})).toBeNull()
