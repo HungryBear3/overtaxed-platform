@@ -1,5 +1,6 @@
 import { FreeCheckFormWrapper } from "@/components/check/FreeCheckFormWrapper"
 import { SiteHeader, SiteFooter } from "@/components/ot-design/SiteChrome"
+import { neutralReportCopyEnabled } from "@/lib/copy/neutral-report"
 import "../ot-design.css"
 
 const CHECK_TITLE = "Free Cook County Property Check"
@@ -13,6 +14,10 @@ export const metadata = {
   openGraph: { title: CHECK_TITLE, description: CHECK_DESCRIPTION, url: CHECK_URL, siteName: "OverTaxed IL", type: "website", images: [{ url: "/opengraph-image", alt: "OverTaxed IL" }] },
   twitter: { card: "summary", title: CHECK_TITLE, description: CHECK_DESCRIPTION, images: ["/opengraph-image"] },
 }
+
+// Read the flag per request, as checkout does. A static page would freeze the
+// build-time value and could name a different product than checkout sells.
+export const dynamic = "force-dynamic"
 
 export default function CheckPage() {
   return (
@@ -34,7 +39,7 @@ export default function CheckPage() {
           </p>
         </div>
 
-        <FreeCheckFormWrapper />
+        <FreeCheckFormWrapper neutralReport={neutralReportCopyEnabled()} />
 
         <div className="mt-12 pt-8 border-t border-gray-200">
           <p className="text-sm text-gray-500 text-center">
@@ -56,7 +61,7 @@ export default function CheckPage() {
         </div>
       </main>
 
-      <SiteFooter freeCheckLanding />
+      <SiteFooter freeCheckLanding neutralReport={neutralReportCopyEnabled()} />
     </div>
   )
 }

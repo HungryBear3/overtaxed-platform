@@ -7,7 +7,7 @@ import { isPreviewFreeCheckResponse } from "@/lib/analytics/free-check-funnel"
 import { useEffect, useMemo, useState } from "react"
 import Link from "next/link"
 
-import { CC_02, CC_05, CC_11, CC_12, cc08 } from "@/lib/copy/canonical"
+import { CC_02, CC_05, CC_10, CC_11, CC_12, cc08 } from "@/lib/copy/canonical"
 import {
   DEFAULT_SOURCE_TTL_MS,
   SAME_DAY_REQUIRED_WITHIN_DAYS,
@@ -154,7 +154,11 @@ export function isCanonicalResultOutcome(value: unknown): value is ResultOutcome
 
 interface Props {
   result: Result
+  /** The server's checkout flag. It selects offer copy only, never eligibility. */
+  neutralReport?: boolean
 }
+
+const LEGACY_OFFER_LABEL = "DIY Appeal Packet $69"
 
 const ASSESSOR_HOSTS = new Set(["cookcountyassessoril.gov", "www.cookcountyassessoril.gov"])
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/
@@ -228,7 +232,8 @@ function formatDate(iso: string): string {
   return d.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })
 }
 
-export function FreeCheckResult({ result }: Props) {
+export function FreeCheckResult({ result, neutralReport = false }: Props) {
+  const offerLabel = neutralReport ? `${NEUTRAL_REPORT_NAME} ${NEUTRAL_REPORT_PRICE}` : LEGACY_OFFER_LABEL
   const [email, setEmail] = useState("")
   const [township, setTownship] = useState(
     result.subject.township?.replace(/\s*Township$/i, "").trim() || "Free Check"
@@ -809,12 +814,12 @@ export function FreeCheckResult({ result }: Props) {
               open, and a signed eligibility policy. The county's own filing
               link is not gated — it is free and it is theirs. */}
           <div className="mt-3 flex flex-wrap gap-3">
-            {canOffer && <p>{NEUTRAL_REPORT_LIMITS}</p>}
+            {canOffer && <p>{neutralReport ? NEUTRAL_REPORT_LIMITS : CC_10}</p>}
             {canOffer && (
               <>
                 <Link href="/checkout?plan=diy"
                   className="inline-flex items-center justify-center bg-blue-600 text-white font-semibold px-5 py-2.5 rounded-lg hover:bg-blue-700 transition-colors text-sm">
-                  {NEUTRAL_REPORT_NAME} {NEUTRAL_REPORT_PRICE}
+                  {offerLabel}
                 </Link>
                 <Link href="/pricing"
                   className="inline-flex items-center justify-center border border-gray-300 bg-white text-gray-700 font-semibold px-5 py-2.5 rounded-lg hover:bg-gray-50 transition-colors text-sm">
@@ -844,12 +849,12 @@ export function FreeCheckResult({ result }: Props) {
             <li>Confirm your own filing deadline with the Cook County Assessor.</li>
             <li>Decide for yourself whether to file — the county's filing route is free.</li>
           </ol>
-          {canOffer && <p>{NEUTRAL_REPORT_LIMITS}</p>}
+          {canOffer && <p>{neutralReport ? NEUTRAL_REPORT_LIMITS : CC_10}</p>}
           {canOffer && (
             <div className="flex flex-wrap gap-3">
               <Link href="/checkout?plan=diy"
                 className="inline-flex items-center justify-center bg-blue-600 text-white font-semibold px-6 py-3 rounded-lg hover:bg-blue-700 transition-colors text-sm">
-                {NEUTRAL_REPORT_NAME} {NEUTRAL_REPORT_PRICE}
+                {offerLabel}
               </Link>
               <Link href="/pricing"
                 className="inline-flex items-center justify-center border border-gray-300 bg-white text-gray-700 font-semibold px-6 py-3 rounded-lg hover:bg-gray-50 transition-colors text-sm">

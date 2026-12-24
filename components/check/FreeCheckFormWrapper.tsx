@@ -109,7 +109,7 @@ function clearCachedResult(): void {
   }
 }
 
-export function FreeCheckFormWrapper() {
+export function FreeCheckFormWrapper({ neutralReport = false }: { neutralReport?: boolean }) {
   const [result, setResult] = useState<Result | null>(null)
 
   useEffect(() => {
@@ -130,7 +130,7 @@ export function FreeCheckFormWrapper() {
   return (
     <div className="space-y-8">
       <FreeCheckForm onResult={handleResult} onReset={handleReset} />
-      {result && <FreeCheckResult result={result} />}
+      {result && <FreeCheckResult result={result} neutralReport={neutralReport} />}
     </div>
   )
 }

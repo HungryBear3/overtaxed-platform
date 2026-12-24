@@ -7,6 +7,21 @@ import { FreeCheckResult, type Result } from '@/components/check/FreeCheckResult
 import { canonicalFreeCheckOutcome } from '@/lib/free-check-outcome-contract'
 import { CC_02, CC_11 } from '@/lib/copy/canonical'
 import { NEUTRAL_REPORT_NAME, NEUTRAL_REPORT_LIMITS } from '@/lib/copy/neutral-report'
+import CheckPage from '@/app/check/page'
+import CheckoutPage from '@/components/ot-design/CheckoutPage'
+
+const mockPush = jest.fn()
+/** Only the checkout tests turn preview mode off; every other test keeps the real gate. */
+let mockPreviewOff = false
+jest.mock('@/app/ot-design.css', () => ({}))
+jest.mock('next/navigation', () => ({
+  ...jest.requireActual<typeof import('next/navigation')>('next/navigation'),
+  useRouter: () => ({ push: mockPush }),
+}))
+jest.mock('@/lib/marketing/preview-gate-client', () => {
+  const actual = jest.requireActual<typeof import('@/lib/marketing/preview-gate-client')>('@/lib/marketing/preview-gate-client')
+  return { ...actual, isClientPreviewStubMode: () => (mockPreviewOff ? false : actual.isClientPreviewStubMode()) }
+})
 
 /** Noon in Chicago, inside the fictional window below and on the retrieval day. */
 const FIXTURE_NOW = new Date('2026-09-15T17:00:00.000Z')
@@ -48,9 +63,9 @@ function fixture(patch: Record<string, unknown> = {}): Result {
     avgComparableAssessedValue: null, equityRatio: null, targetEquityRatio: 10, avgCompEquityRatio: null, assessmentGap: null, potentialOverpaymentPerYear: null, potentialOverpayment3Year: null, appealArgumentText: null, appealWindowStatus: open, propertyCharacteristics: null, source: 'Cook County Open Data', ...patch,
   } as unknown as Result
 }
-async function home(result: Result) {
+async function home(result: Result, neutralReport = true) {
   global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => result })
-  render(<HomePage neutralReport />)
+  render(<HomePage neutralReport={neutralReport} />)
   fireEvent.change(screen.getAllByPlaceholderText('123 S Sample Ave, La Grange IL')[1], { target: { value: '1234 N Sample St, Chicago IL 60600' } })
   fireEvent.click(screen.getByRole('button', { name: /check my assessment/i }))
   await waitFor(() => expect(document.querySelector('.ot-check-result')).not.toBeNull())
@@ -70,7 +85,107 @@ function expectNoOffer(panel: HTMLElement) {
 beforeEach(() => { Object.defineProperty(window, 'scrollTo', { value: jest.fn(), writable: true }); sessionStorage.clear(); freezeDate() })
 afterEach(() => { cleanup(); jest.restoreAllMocks(); jest.useRealTimers(); global.fetch = originalFetch })
 
+const LEGACY_OFFER = 'DIY Appeal Packet $69'
+function expectOffer(container: HTMLElement, neutralReport: boolean) {
+  const links = container.querySelectorAll('a[href="/checkout?plan=diy"]')
+  expect(links).toHaveLength(1)
+  expect(links[0].textContent).toBe(neutralReport ? `${NEUTRAL_REPORT_NAME} $69` : LEGACY_OFFER)
+  expect(container.querySelectorAll('a[href="/pricing"]')).toHaveLength(1)
+  if (neutralReport) {
+    expect(container.textContent).toContain(NEUTRAL_REPORT_LIMITS)
+    expect(container.textContent).not.toContain('DIY Appeal Packet')
+  } else {
+    expect(container.textContent).not.toContain(NEUTRAL_REPORT_LIMITS)
+    expect(container.textContent).not.toContain(NEUTRAL_REPORT_NAME)
+  }
+}
+
+describe('checkout acknowledgment gate: offline synthetic component integration', () => {
+  beforeEach(() => { mockPreviewOff = true; mockPush.mockClear() })
+  afterEach(() => { mockPreviewOff = false })
+
+  async function gatedCheckout(neutralReport: boolean, status: string) {
+    const fetchMock = jest.fn().mockResolvedValue({
+      ok: false,
+      status: 409,
+      json: async () => ({ code: 'T2_ACKNOWLEDGMENT_REQUIRED', acknowledgmentToken: 'synthetic-token', window: { township: 'Lake View', status } }),
+    })
+    global.fetch = fetchMock
+    const { container } = render(<CheckoutPage neutralReport={neutralReport} />)
+    fireEvent.change(screen.getByLabelText('First name'), { target: { value: 'Sample' } })
+    fireEvent.change(screen.getByLabelText('Last name'), { target: { value: 'Person' } })
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'sample@example.com' } })
+    fireEvent.change(screen.getByLabelText('Property address'), { target: { value: '1234 N Sample St, Chicago IL 60600' } })
+    const form = container.querySelector('form') as HTMLFormElement
+    fireEvent.submit(form)
+    await screen.findByRole('status')
+    const sessionCalls = () => fetchMock.mock.calls.filter(([url]) => url === '/api/checkout/session')
+    expect(sessionCalls()).toHaveLength(1)
+    return { container, form, sessionCalls }
+  }
+
+  test.each([true, false])('open T2 acknowledgment follows product and requires consent: neutral=%s', async neutral => {
+    const { form, sessionCalls } = await gatedCheckout(neutral, 'open')
+    const status = screen.getByRole('status')
+    expect(status.textContent).toContain(neutral ? NEUTRAL_REPORT_NAME : 'you review it, sign it, and file it')
+    expect(status.textContent).not.toMatch(/analysis only|isn.t confirmed|case for an appeal|not been charged/i)
+    const ack = screen.getByRole('checkbox') as HTMLInputElement
+    expect(ack.checked).toBe(false)
+    await act(async () => { fireEvent.submit(form) })
+    expect(sessionCalls()).toHaveLength(1)
+    fireEvent.click(ack)
+    await act(async () => { fireEvent.submit(form) })
+    expect(sessionCalls()).toHaveLength(2)
+    expect(JSON.parse(sessionCalls()[1][1].body)).toMatchObject({tier:'T2', analysisAcknowledged:true, acknowledgmentToken:'synthetic-token'})
+    expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false)
+  })
+
+  test.each(['closed', 'unknown', 'future_cycle'])('neutral checkout refuses a %s window without appeal-analysis copy', async status => {
+    const { container, form, sessionCalls } = await gatedCheckout(true, status)
+    expect(screen.getByRole('status').textContent).toContain('We cannot accept this order')
+    expect(screen.getByRole('status').textContent).toContain('You have not been charged')
+    expect(container.querySelector('input[type="checkbox"]')).toBeNull()
+    expect(container.textContent).not.toMatch(/assessment analysis|ordering analysis|case for an appeal|appeal window|fileable appeal/i)
+    expect((screen.getByRole('button', { name: 'Payment unavailable' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.queryByRole('button', { name: 'Confirm and continue' })).toBeNull()
+
+    // A submit event that bypasses the disabled button is still refused locally.
+    await act(async () => { fireEvent.submit(form) })
+    expect(sessionCalls()).toHaveLength(1)
+    expect(mockPush).not.toHaveBeenCalled()
+
+    // Another property can still be checked.
+    fireEvent.change(screen.getByLabelText('Property address'), { target: { value: '5678 N Sample St, Chicago IL 60600' } })
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Payment unavailable' })).toBeNull()
+  })
+
+  test.each([
+    ['closed', "I'm ordering analysis only"],
+    ['unknown', "I'm ordering an assessment analysis now"],
+  ])('legacy checkout keeps its %s acknowledgment flow', async (status, copy) => {
+    const { container, form, sessionCalls } = await gatedCheckout(false, status)
+    expect(screen.getByRole('status').textContent).toContain(copy)
+    const confirm = screen.getByRole('button', { name: 'Confirm and continue' }) as HTMLButtonElement
+    expect(confirm.disabled).toBe(true)
+    fireEvent.click(container.querySelector('input[type="checkbox"]') as HTMLInputElement)
+    expect(confirm.disabled).toBe(false)
+    fireEvent.submit(form)
+    await waitFor(() => expect(sessionCalls()).toHaveLength(2))
+    expect(JSON.parse(sessionCalls()[1][1].body)).toMatchObject({ tier: 'T2', analysisAcknowledged: true, acknowledgmentToken: 'synthetic-token' })
+    await screen.findByRole('button', { name: 'Confirm and continue' })
+  })
+})
+
 describe('OT qualified offer: offline synthetic component integration', () => {
+  test('qualified legacy homepage names only the product at checkout', async () => {
+    const panel = await home(fixture(), false)
+    expectDisclosure(panel)
+    expect(panel.querySelector('a[href="/checkout?plan=diy"]')?.textContent).toBe(LEGACY_OFFER)
+    expect(panel.textContent).not.toContain(NEUTRAL_REPORT_NAME)
+    expect(panel.textContent).not.toContain(NEUTRAL_REPORT_LIMITS)
+    expect(panel.querySelector('a[href^="https://www.cookcountyassessoril.gov/"]')).not.toBeNull()
+  })
   test('qualified canonical verified-open homepage offers neutral $69 with math/source disclosure', async () => {
     const panel = await home(fixture())
     expectDisclosure(panel)
@@ -85,10 +200,46 @@ describe('OT qualified offer: offline synthetic component integration', () => {
     expect(panel.textContent).toMatch(/at no cost|filing route is free|file[^.]*for free/i)
   })
   test('qualified /check surface offers the same neutral $69 report (acceptance, not characterization)', () => {
-    const { container } = render(<FreeCheckResult result={fixture()} />)
+    const { container } = render(<FreeCheckResult result={fixture()} neutralReport />)
     expectDisclosure(container)
     expect(container.querySelector('a[href="/checkout?plan=diy"]')?.textContent).toBe(`${NEUTRAL_REPORT_NAME} $69`)
     expect(container.textContent).toContain(NEUTRAL_REPORT_LIMITS)
+  })
+  const offerBranches = [
+    { branch: 'argument card', patch: { appealArgumentText: 'Synthetic argument text.' }, shown: 'Your appeal argument', hidden: 'What happens next' },
+    { branch: 'next-steps card', patch: {}, shown: 'What happens next', hidden: 'Your appeal argument' },
+  ]
+  describe.each([true, false])('/check offer with neutralReport=%s', neutralReport => {
+    test.each(offerBranches)('$branch names the product checkout will sell', ({ patch, shown, hidden }) => {
+      const { container } = render(<FreeCheckResult result={fixture(patch)} neutralReport={neutralReport} />)
+      expect(container.textContent).toContain(shown)
+      expect(container.textContent).not.toContain(hidden)
+      expectOffer(container, neutralReport)
+    })
+    test.each(offerBranches)('$branch withholds the offer for closed and expired windows', ({ patch }) => {
+      const windows = [
+        { ...open, status: 'closed', closeDate: '2026-09-14' },
+        { ...open, freshnessExpiresAt: '2026-09-15T16:59:59.000Z' },
+      ]
+      for (const appealWindowStatus of windows) {
+        const { container } = render(<FreeCheckResult result={fixture({ ...patch, appealWindowStatus })} neutralReport={neutralReport} />)
+        expectNoOffer(container)
+        expect(container.textContent).not.toContain(NEUTRAL_REPORT_LIMITS)
+        cleanup()
+      }
+    })
+    test('the check page passes the server checkout flag through the wrapper', () => {
+      const prior = process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED
+      process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED = String(neutralReport)
+      try {
+        sessionStorage.setItem('freeCheckResult_v2', JSON.stringify(fixture()))
+        const { container } = render(<CheckPage />)
+        expectOffer(container.querySelector('main') as HTMLElement, neutralReport)
+      } finally {
+        if (prior === undefined) delete process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED
+        else process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED = prior
+      }
+    })
   })
   const withheld = [
     ['inconclusive', canonicalFreeCheckOutcome('insufficient_evidence', 'no_comparable_level')],
