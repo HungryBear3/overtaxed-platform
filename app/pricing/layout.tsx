@@ -22,7 +22,7 @@ import { NEUTRAL_REPORT_LIMITS, NEUTRAL_REPORT_NAME, NEUTRAL_REPORT_PRICE, neutr
  * `app/page.tsx` uses — and CC-10 itself is rendered twice in the page body.
  */
 const PRICING_DESCRIPTION =
-  "The $69 DIY Appeal Packet is the only paid offer. It is a preparation service: we prepare it, and you review it, sign it, and file it with the county yourself. OverTaxed IL is not a law firm and does not guarantee a reduction.";
+  "Check Cook County assessment records for free. Where available, the $69 DIY Appeal Packet is a preparation service. You review, sign and file it yourself.";
 
 const legacyMetadata: Metadata = {
   title: "Cook County Property Tax Appeal Pricing",

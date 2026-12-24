@@ -44,6 +44,8 @@ import "../ot-design.css"
 const REFUNDS_DESCRIPTION =
   "OverTaxed IL refund policy, governing terms, and instructions for requesting review of an order."
 
+export const dynamic = "force-dynamic"
+
 export const metadata = {
   title: "Refund Policy",
   description: REFUNDS_DESCRIPTION,
