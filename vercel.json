@@ -14,7 +14,8 @@
   "git": {
     "deploymentEnabled": {
       "abigail/ot-503-canonical-20261106": false,
-      "feat/ot-release1217": false
+      "feat/ot-release1217": false,
+      "rex/ot-offer-parity-1223": false
     }
   }
 }
