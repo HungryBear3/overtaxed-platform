@@ -22,6 +22,11 @@ jest.mock("@vercel/blob",()=>({
   put:async(pathname:string,bytes:Buffer)=>{if(mockStore.has(pathname))throw Error('duplicate');mockStore.set(pathname,Buffer.from(bytes));return {pathname}},
   get:async(pathname:string)=>{const bytes=mockStore.get(pathname);return bytes?{statusCode:200,blob:{pathname},stream:new Response(new Uint8Array(bytes)).body}:null},
 }))
+const swapBlob=(pathname:string,bytes:Buffer|null)=>{
+  const prior=mockStore.get(pathname)??null
+  if(bytes)mockStore.set(pathname,Buffer.from(bytes));else mockStore.delete(pathname)
+  return prior
+}
 const pin = "14000000000000", other = "14000000000001"
 const field = (label: string, key: string) => `<div><span class="label-a">${label}</span><div class="field--name-field-${key}"><time datetime="2026-09-${key === "last-file-date" ? "24" : "01"}T12:00:00Z">9/${key === "last-file-date" ? "24" : "01"}/2026</time></div></div>`
 const card = (name: string) => `<div class="views-row"><div class="row On title"><div class="views-field-title">${name}</div><div class="open-appeal">Open For Appeals Until 9/24/2026</div></div><div class="row copy">${field("Reassessment Notice Date", "reassessment-notice-date")}${field("Last File Date", "last-file-date")}</div></div>`
@@ -109,7 +114,7 @@ test("sealed records → disposable PostgreSQL → synthetic settlement → priv
       expect(mockStore.size).toBe(before);expect(noFetch).not.toHaveBeenCalled()
       await client.query('COMMIT')
       if(!stored)throw Error('no confirmed bundle')
-      await exercisePaidDownload(client,orderId,pin,stored.write,generated.receipt)
+      await exercisePaidDownload(client,orderId,pin,stored.write,generated.receipt,swapBlob)
       expect(noFetch).not.toHaveBeenCalled()
     }
   }catch(error){

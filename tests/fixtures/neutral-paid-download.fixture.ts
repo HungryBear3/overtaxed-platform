@@ -10,13 +10,16 @@ import { createNeutralCustomerZip, neutralCustomerZipLocator } from '@/lib/fulfi
 import { openNeutralQaReview, decideNeutralQaReview } from '@/lib/fulfillment-runtime/neutral-qa-store'
 import { readNeutralOperatorArtifact } from '@/lib/fulfillment-runtime/neutral-operator-read-store'
 import { promoteApprovedNeutralCustomerZip } from '@/lib/fulfillment-runtime/neutral-customer-promotion'
-import { readNeutralCustomerZip } from '@/lib/fulfillment-runtime/neutral-customer-zip-storage'
+import { readNeutralBundle } from '@/lib/fulfillment-runtime/neutral-report-storage'
+import { readNeutralCustomerZip, writeNeutralCustomerZip } from '@/lib/fulfillment-runtime/neutral-customer-zip-storage'
 import { claimNeutralRefund, recordNeutralRefundReceipt, verifyNeutralRefundReceipt } from '@/lib/fulfillment-runtime/neutral-refund-store'
 import type { NeutralReportWrite, NeutralReportReceipt } from '@/lib/fulfillment/neutral-report-content'
 
 // Fixture-only ancillary schema, not migration or grant parity. The reservation,
 // generated report, settlement binding and reversal are the journey's own rows.
-export async function exercisePaidDownload(client:Client, orderId:string, propertyPin:string, report:NeutralReportWrite, receipt:NeutralReportReceipt) {
+export async function exercisePaidDownload(client:Client, orderId:string, propertyPin:string, report:NeutralReportWrite, receipt:NeutralReportReceipt,
+  // Replaces (or, with null, removes) an object in the caller's private SDK fake and returns the prior bytes.
+  swapBlob:(pathname:string,bytes:Buffer|null)=>Buffer|null) {
   const propertyAddress='100 Example Street'
   const fingerprint=computePropertyBindingFingerprint({orderId,propertyPin,propertyAddress})
   const bytes=createNeutralCustomerZip(report)
@@ -47,8 +50,14 @@ export async function exercisePaidDownload(client:Client, orderId:string, proper
     const db=createNeutralTransactionExecutor(client)
     const reviewerKey='admin:fixture'
     expect(await openNeutralQaReview({orderId,reviewerKey},{db})).toMatchObject({ok:true})
-    const approve=()=>decideNeutralQaReview({orderId,reviewerKey,decision:'approve',reasonCode:'QA_PASSED',minutesSpent:1},{db})
+    const approve=(reviewer:string=reviewerKey)=>decideNeutralQaReview({orderId,reviewerKey:reviewer,decision:'approve',reasonCode:'QA_PASSED',minutesSpent:1},{db})
     expect(await approve()).toMatchObject({ok:false,blocker:'QA_READ_AUDIT_REQUIRED'})
+    // Another operator's read attempt must not satisfy the assigned reviewer's read audit.
+    await client.query('SAVEPOINT wrong_reviewer_case')
+    await readNeutralOperatorArtifact({orderId,actorKey:'admin:other',artifactKind:'INTERNAL_PDF',expectedSha256:receipt.pdfSha256},{db})
+    expect(await approve()).toMatchObject({ok:false,blocker:'QA_READ_AUDIT_REQUIRED'})
+    expect(await approve('admin:other')).toMatchObject({ok:false})
+    await client.query('ROLLBACK TO SAVEPOINT wrong_reviewer_case')
     // Alternate disposition on the same paid fixture; discard it before the approval branch.
     await client.query('SAVEPOINT refund_case')
     expect(await decideNeutralQaReview({orderId,reviewerKey,decision:'unavailable',reasonCode:'REPORT_INCOMPLETE',minutesSpent:1},{db})).toMatchObject({status:'REFUND_REQUIRED',refundInitiated:false})
@@ -66,7 +75,55 @@ export async function exercisePaidDownload(client:Client, orderId:string, proper
     const served=await readNeutralOperatorArtifact({orderId,actorKey:reviewerKey,artifactKind:'INTERNAL_PDF',expectedSha256:receipt.pdfSha256},{db})
     if(!served.ok)throw Error(served.blocker)
     expect(served.bytes.equals(report.pdf)).toBe(true)
+    // Even after a valid audited read, only the assigned reviewer may approve.
+    const review=async()=>(await client.query('SELECT status::text,reviewer_key,decided_at FROM ot_neutral_qa_review WHERE order_id=$1',[orderId])).rows
+    const undecided=await review()
+    expect(await approve('admin:other')).toMatchObject({ok:false})
+    expect(await review()).toEqual(undecided)
     expect(await approve()).toMatchObject({ok:true,status:'APPROVED',customerArtifactPending:true})
+    const promotionFlag='OT_NEUTRAL_CUSTOMER_ZIP_PROMOTION_ENABLED'
+    const promotionState=async()=>(await client.query(`SELECT (SELECT count(*)::int FROM ot_fulfillment) AS fulfillments,
+      (SELECT count(*)::int FROM ot_fulfillment_artifact) AS artifacts,q.fulfillment_id,q.customer_artifact_sha256,
+      r.customer_zip_sha256,r.customer_zip_byte_size,r.customer_zip_locator,r.customer_zip_media_type,r.customer_zip_filename
+      FROM ot_neutral_report_reservation r JOIN ot_neutral_qa_review q ON q.reservation_id=r.id WHERE r.order_id=$1`,[orderId])).rows
+    const attempts=async()=>(await client.query('SELECT status,zip_sha256 FROM ot_neutral_customer_zip_attempt')).rows
+    const unpromoted=[{fulfillments:0,artifacts:0,fulfillment_id:null,customer_artifact_sha256:null,customer_zip_sha256:null,
+      customer_zip_byte_size:null,customer_zip_locator:null,customer_zip_media_type:null,customer_zip_filename:null}]
+    expect(await promotionState()).toEqual(unpromoted)
+    // Activation withdrawn after the object is durable but before promotion commits.
+    await client.query('SAVEPOINT withdrawal_case')
+    const writeThenWithdraw=jest.fn(async(input:Buffer)=>{
+      const stored=await writeNeutralCustomerZip(input)
+      process.env[promotionFlag]='false'
+      return stored
+    })
+    expect(await promoteApprovedNeutralCustomerZip(orderId,{db,writeCustomerZip:writeThenWithdraw})).toEqual({ok:false,blocker:'FLAG_DISABLED'})
+    expect(writeThenWithdraw).toHaveBeenCalledTimes(1)
+    expect(await promotionState()).toEqual(unpromoted)
+    expect(await attempts()).toEqual([{status:'WRITE_CONFIRMED',zip_sha256:sha}])
+    expect((await readNeutralCustomerZip(locator)).equals(bytes)).toBe(true)
+    // An explicitly re-enabled retry reuses the confirmed object without writing again.
+    process.env[promotionFlag]='true'
+    const retryWrite=jest.fn(writeNeutralCustomerZip)
+    expect(await promoteApprovedNeutralCustomerZip(orderId,{db,writeCustomerZip:retryWrite})).toMatchObject({ok:true,created:true,sha256:sha})
+    expect(retryWrite).not.toHaveBeenCalled()
+    expect(await attempts()).toEqual([{status:'PROMOTED',zip_sha256:sha}])
+    await client.query('ROLLBACK TO SAVEPOINT withdrawal_case')
+    // SQL rollback does not undo object writes; remove the object so the normal branch writes it itself.
+    expect(swapBlob(locator,null)?.equals(bytes)).toBe(true)
+    // Activation withdrawn during the internal bundle read: no external write may start.
+    await client.query('SAVEPOINT prewrite_case')
+    const readThenWithdraw=async(...args:Parameters<typeof readNeutralBundle>)=>{
+      const bundle=await readNeutralBundle(...args)
+      process.env[promotionFlag]='false'
+      return bundle
+    }
+    const blockedWrite=jest.fn(writeNeutralCustomerZip)
+    expect(await promoteApprovedNeutralCustomerZip(orderId,{db,readBundle:readThenWithdraw,writeCustomerZip:blockedWrite})).toEqual({ok:false,blocker:'FLAG_DISABLED'})
+    expect(blockedWrite).not.toHaveBeenCalled()
+    expect(await promotionState()).toEqual(unpromoted)
+    process.env[promotionFlag]='true'
+    await client.query('ROLLBACK TO SAVEPOINT prewrite_case')
     expect(await promoteApprovedNeutralCustomerZip(orderId,{db})).toMatchObject({ok:true,created:true,sha256:sha})
     expect(await promoteApprovedNeutralCustomerZip(orderId,{db})).toMatchObject({ok:true,created:false,sha256:sha})
     const artifact=(await client.query('SELECT fulfillment_id,property_binding_fingerprint FROM ot_fulfillment_artifact')).rows[0]
@@ -82,12 +139,13 @@ export async function exercisePaidDownload(client:Client, orderId:string, proper
     await client.query(`CREATE OR REPLACE TEMP VIEW ot_neutral_delivery_order AS SELECT o.*, '100 Example Street'::text AS "propertyAddress",
       EXISTS(SELECT 1 FROM ot_neutral_runtime_payment_binding b WHERE b.order_id=o.id AND b.session_id=o."stripeSessionId"
         AND NOT EXISTS(SELECT 1 FROM ot_neutral_runtime_settlement_reversal v WHERE v.payment_intent=b.payment_intent)) AS "paymentAuthoritative" FROM ot_order o`)
-    const read=async(mode:'corrupt'|'valid'|'reverse')=>{
+    const read=async(mode:'corrupt'|'interrupted'|'replaced'|'valid'|'reverse')=>{
       const issued=await issue()
       expect(issued.result).toMatchObject({ok:true,artifactSha256:sha,maxUses:1})
       const readBytes=jest.fn(async(input:{locator:string})=>{
         expect(input.locator).toBe(locator)
         if(mode==='reverse')await client.query(`INSERT INTO ot_neutral_runtime_settlement_reversal SELECT payment_intent FROM ot_neutral_runtime_payment_binding WHERE order_id=$1`,[orderId])
+        if(mode==='interrupted')throw Error('interrupted storage read')
         return mode==='corrupt'?Buffer.alloc(bytes.length):readNeutralCustomerZip(input.locator)
       })
       const download=()=>readT2PacketForCapability({capabilityValue:issued.capabilityValue},{store,readBytes})
@@ -101,12 +159,22 @@ export async function exercisePaidDownload(client:Client, orderId:string, proper
       } else {
         expect(response.ok).toBe(false)
         expect(response).not.toHaveProperty('bytes')
-        if(mode==='corrupt')expect(response).toMatchObject({blocker:'CAPABILITY_SPENT_REISSUE_REQUIRED'})
+        if(mode!=='reverse')expect(response).toMatchObject({blocker:'CAPABILITY_SPENT_REISSUE_REQUIRED'})
       }
       expect((await download()).ok).toBe(false)
       expect(readBytes).toHaveBeenCalledTimes(1)
     }
     await read('corrupt')
+    await read('interrupted')
+    // Replace the object actually held by the private SDK fake, then restore it for the valid read.
+    const original=swapBlob(locator,Buffer.alloc(bytes.length,1))
+    try {
+      expect(original?.equals(bytes)).toBe(true)
+      await expect(readNeutralCustomerZip(locator)).rejects.toThrow('NEUTRAL_ZIP_STORAGE_MISMATCH')
+      await read('replaced')
+    } finally {
+      swapBlob(locator,original)
+    }
     await read('valid')
     await read('reverse')
     expect((await issue()).result.ok).toBe(false)
