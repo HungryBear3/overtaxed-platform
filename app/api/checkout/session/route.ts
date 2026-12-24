@@ -551,7 +551,7 @@ export async function POST(req: NextRequest) {
       process.env.OT_NEUTRAL_REPORT_PRODUCTION_ENABLED !== "true" || process.env.OT_NEUTRAL_REPORT_ACTIVE !== "1" || !current.verifiedCalendar))) {
     return NextResponse.json({ code: "RECORDS_UNAVAILABLE", error: "We cannot confirm this report right now. Refresh checkout and try again. You have not been charged." }, {status: 409})
   }
-  let neutralEvidence: null | { capture: import("@/lib/fulfillment-runtime/neutral-admission-capture").AdmissionCapture["payload"]; dataEvidenceSha256: string; sourceContentSha256: string; officialRetrievedAt: string; officialOldestRetrievedAt:string; deadlineEvidenceSha256: string; deadlineIdentitySha256: string; deadlineRetrievedAt: string; admissionSha256: string } = null
+  let neutralEvidence: null | { capture: import("@/lib/commerce/neutral-checkout-runtime").NeutralCheckoutOfficialEvidence["capture"]["payload"]; dataEvidenceSha256: string; sourceContentSha256: string; officialRetrievedAt: string; officialOldestRetrievedAt:string; deadlineEvidenceSha256: string; deadlineIdentitySha256: string; deadlineRetrievedAt: string; admissionSha256: string } = null
   // Default-off alternative commerce authority. This does not sign or reuse the
   // strict merits policy: it admits only the owner-approved neutral records
   // report after independently proving property shape, current-year source
