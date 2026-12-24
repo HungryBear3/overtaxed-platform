@@ -53,6 +53,9 @@ export function generateMetadata(): Metadata {
   }
 }
 
+// Keep the result offer on the same request-time setting as checkout.
+export const dynamic = "force-dynamic";
+
 export default function Page() {
   const neutralReport = neutralReportCopyEnabled();
   return (

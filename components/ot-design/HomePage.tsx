@@ -1046,9 +1046,9 @@ function HeroCheckResult({
               presented as a choice is still an offer. BL-F3 requires CC-10
               wherever $69 appears, so it renders directly beneath the price. */}
           <div className="ot-result-tier-actions" aria-label="Filing options">
-            <a href="/checkout?plan=diy" className="ot-cta ot-cta-block ot-result-tier-cta">{NEUTRAL_REPORT_NAME} {NEUTRAL_REPORT_PRICE}</a>
+            <a href="/checkout?plan=diy" className="ot-cta ot-cta-block ot-result-tier-cta">{neutralReport ? NEUTRAL_REPORT_NAME : "DIY Appeal Packet"} {NEUTRAL_REPORT_PRICE}</a>
           </div>
-          <div className="ot-result-altline">{NEUTRAL_REPORT_LIMITS}</div>
+          <div className="ot-result-altline">{neutralReport ? NEUTRAL_REPORT_LIMITS : CC_10}</div>
           <div className="ot-result-altline">You can file on your own with the county at no cost. <a href="https://www.cookcountyassessoril.gov/assessment-calendar-and-deadlines" target="_blank" rel="noopener noreferrer">Confirm your own filing deadline with the county</a>.</div>
         </>
       ) : (

@@ -79,6 +79,9 @@ function recordOutcome(emit: () => void): void {
   }
 }
 
+/** The neutral report has no closed-window or unconfirmed-window variant to acknowledge. */
+const NEUTRAL_WINDOW_REFUSAL = "We cannot accept this order. This report is sold only while the official Cook County Assessor filing window for the property's township is verified open. You have not been charged."
+
 function checkoutKey(): string {
   return globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(16).padStart(8, "0")}-0000-4000-8000-${Math.random().toString(16).slice(2, 14).padEnd(12, "0")}`
 }
@@ -153,6 +156,12 @@ export default function CheckoutPage({ initialPlan = "diy", neutralReport = fals
     event.preventDefault()
     if (previewMode) {
       setError("Preview checkout disabled — Stripe is not called in this environment.")
+      return
+    }
+    // Refused here as well as in the button, so no submit path can acknowledge
+    // an analysis-only order for the neutral report.
+    if (neutralReport && gate?.code === "T2_ACKNOWLEDGMENT_REQUIRED") {
+      setError(NEUTRAL_WINDOW_REFUSAL)
       return
     }
     const tier = PLAN_TO_TIER[planId]
@@ -234,6 +243,7 @@ export default function CheckoutPage({ initialPlan = "diy", neutralReport = fals
   }
 
   const isAcknowledgmentGate = gate?.code === "T2_ACKNOWLEDGMENT_REQUIRED"
+  const isNeutralRefusal = neutralReport && isAcknowledgmentGate
   const isT3Blocked = gate?.code === "T3_WINDOW_BLOCKED" || gate?.code === "NOTICE_REVIEW_REQUIRED"
   const isAmbiguous = gate?.code === "ADDRESS_AMBIGUOUS"
 
@@ -312,7 +322,16 @@ export default function CheckoutPage({ initialPlan = "diy", neutralReport = fals
                   />
                 </label>
 
-                {isAcknowledgmentGate && (
+                {isNeutralRefusal && (
+                  <div style={gateCardStyle} role="status">
+                    <strong>{gate?.window?.status === "closed" ? "Your township's Assessor filing window is closed right now." : "We can't confirm that your township's Assessor filing window is open."}</strong>
+                    <p style={{ margin: "8px 0" }}>{NEUTRAL_WINDOW_REFUSAL}</p>
+                    <p style={{ margin: "8px 0" }}>To check a different property, change the address above.</p>
+                    <Link href="/check">Check a property for free</Link>
+                  </div>
+                )}
+
+                {isAcknowledgmentGate && !neutralReport && (
                   <div style={gateCardStyle} role="status">
                     <strong>{gate.window?.status === "closed" ? "Your township's appeal window is closed right now." : "Your township's official window isn't confirmed yet."}</strong>
                     <p style={{ margin: "8px 0" }}>
@@ -378,7 +397,7 @@ export default function CheckoutPage({ initialPlan = "diy", neutralReport = fals
 
                 <div className="ot-checkout-total"><div className="ot-checkout-total-key">{plan.name}</div><div className="ot-checkout-total-val">{plan.price}</div></div>
 
-                {isT3Blocked && !showNoticeForm ? (
+                {isNeutralRefusal || (isT3Blocked && !showNoticeForm) ? (
                   <button type="button" className="ot-cta ot-cta-block ot-cta-tall" disabled>Payment unavailable</button>
                 ) : isT3Blocked && gate?.code === "NOTICE_REVIEW_REQUIRED" ? (
                   <button type="button" className="ot-cta ot-cta-block ot-cta-tall" disabled>Payment unavailable</button>
