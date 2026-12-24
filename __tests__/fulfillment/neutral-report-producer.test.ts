@@ -1,6 +1,9 @@
 /** @jest-environment node */
+import { createHash } from "node:crypto"
+import { constants, inflateSync } from "node:zlib"
 import { ASSESSOR_CONTEXT } from "@/lib/deadlines/assessor-calendar-context"
 import { TOWNSHIPS } from "@/lib/townships"
+import { assessedPerSqftDisplay } from "@/lib/fulfillment/neutral-report-content"
 import { produceNeutralReport } from "@/lib/fulfillment-runtime/neutral-report-producer"
 import { installNeutralTestRuntime, TestNeutralRepository } from "@/test-support/neutral-report-runtime"
 
@@ -329,6 +332,152 @@ test.each(["commit-timeout", "unknown", "conflict"] as const)("order binding han
 test("a CONFIRMED promote carrying a wrong receipt is reconciled only against exact durable receipt", async () => {
   const repo = new TestNeutralRepository(); repo.wrongPromoteReceipt = true
   await withRuntimeFetch(async () => { expect((await produceNeutralReport({ orderId: "ord_wrong_return", propertyPin: pin })).ok).toBe(true) }, undefined, repo)
+})
+
+const squash = (value: string) => value.replace(/\s+/g, "")
+/** Reads drawn text back from PDF content streams, ignoring whitespace so line wrapping cannot hide a match. */
+function pdfText(pdf: Buffer): string {
+  const out: string[] = []
+  for (const match of Array.from(pdf.toString("latin1").matchAll(/stream\r?\n([\s\S]*?)(?:\r?\n)?endstream/g))) {
+    let content = match[1]
+    try { content = inflateSync(Buffer.from(match[1], "latin1"), { finishFlush: constants.Z_SYNC_FLUSH }).toString("latin1") } catch { /* uncompressed stream */ }
+    if (!/\bT[jJ]\b/.test(content)) continue
+    for (const token of Array.from(content.matchAll(/\(((?:\\[\s\S]|[^\\()])*)\)|<([0-9A-Fa-f\s]+)>/g))) {
+      out.push(token[2] !== undefined
+        ? Buffer.from(squash(token[2]), "hex").toString("latin1")
+        : token[1].replace(/\\([0-7]{1,3})/g, (_all, octal) => String.fromCharCode(parseInt(octal, 8))).replace(/\\([\s\S])/g, "$1"))
+    }
+  }
+  return squash(out.join(""))
+}
+const sectionHeadings = ["1. SUBJECT PROPERTY - OFFICIAL RECORDS", "2. MATCHING FILTER", "3. MATCHING PROPERTIES AND VISIBLE ARITHMETIC", "4. OFFICIAL FILING WINDOW", "5. SOURCE RECEIPTS", "6. PROVENANCE MANIFEST"]
+
+test("customer PDF is readable and private while the stored manifest stays complete", async () => {
+  await withRuntimeFetch(async repo => {
+    const orderId = "ord_private_reference_7731"
+    const result = await produceNeutralReport({ orderId, propertyPin: pin })
+    expect(result.ok).toBe(true); if (!result.ok) return
+    const { write } = repo.confirmed.get(result.receipt.key)!
+    const text = pdfText(write.pdf)
+    expect(write.pdf.toString("latin1").match(/\/Type\s*\/Page\b/g)).toHaveLength(2) // fixed one-match fixture must have no trailing blank page
+    expect(text).toContain(squash("Your property report"))
+    expect(text).not.toContain("================")
+    const positions = ["HOW TO READ THIS REPORT", ...sectionHeadings].map(heading => text.indexOf(squash(heading)))
+    expect(positions.every(position => position >= 0)).toBe(true)
+    expect(positions).toEqual([...positions].sort((a, b) => a - b))
+    for (const expected of [
+      pin, other, "$30,000 / 1,200 sq ft = $25.00 per sq ft",
+      "not a tax bill or tax rate", "not a market value or sale price", "not a savings estimate",
+      "Report template: ot-neutral-records-report-pdf-csv/1.1.1", "Matching properties listed: 1",
+    ]) expect(text).toContain(squash(expected))
+    for (const forbidden of [orderId, "Order reference", "{\"", "orderId", "commercePolicyVersion", "strictQualificationAuthorized", "candidatePoolHashDomain", "No matching properties were found"])
+      expect(text).not.toContain(squash(forbidden))
+    const manifest = JSON.parse(write.manifestJson)
+    expect(manifest).toEqual(expect.objectContaining({
+      orderId, subjectPin: pin, templateVersion: "ot-neutral-records-report-pdf-csv/1.1.1", strictQualificationAuthorized: false,
+      commercePolicyVersion: expect.any(String), candidatePoolHashDomain: expect.any(String), rejectedByReason: expect.any(Object),
+      subjectProration: expect.any(Object), sources: expect.any(Array), matchingPropertyCount: 1,
+    }))
+  })
+})
+
+test.each([
+  [30006, 1200, "25.01", "25.0050"],
+  [30018, 1200, "25.02", "25.0150"],
+  [30031, 1201, "25.00", "25.0050"], // 25.00499...: rounding the 4-decimal figure again would wrongly give 25.01
+  [1, 20000, "0.00", "0.0001"],
+  [30000, 1200.5, "24.99", "24.9896"],
+  [0, 1200, "0.00", "0.0000"],
+] as const)("exact half-up rate for %p / %p is %p and %p", (assessed, sqft, two, four) => {
+  expect(assessedPerSqftDisplay(assessed, sqft, 2)).toBe(two)
+  expect(assessedPerSqftDisplay(assessed, sqft, 4)).toBe(four)
+})
+
+test.each([
+  [30006, 1200, "25.01", "25.0050"],
+  [30018, 1200, "25.02", "25.0150"],
+  [30031, 1201, "25.00", "25.0050"],
+] as const)("PDF subject, PDF match and CSV show exact rates for %p / %p", async (assessed, sqft, two, four) => {
+  await withRuntimeFetch(async repo => {
+    const result = await produceNeutralReport({ orderId: "ord_exact_rates", propertyPin: pin })
+    expect(result.ok).toBe(true); if (!result.ok) return
+    const { write } = repo.confirmed.get(result.receipt.key)!
+    const text = pdfText(write.pdf)
+    for (const expected of [
+      `$${assessed.toLocaleString("en-US")} / ${sqft.toLocaleString("en-US")} sq ft = $${two} per sq ft`,
+      `Match 1 of 1: PIN ${other}`, "Year built 1950", `$${assessed} / ${sqft} = $${two} per sq ft`,
+      "rounded half up",
+    ]) expect(text).toContain(squash(expected))
+    expect(write.csv.toString()).toContain(`"${sqft}","1950","${assessed}","${four}"`)
+  }, (url, response) => {
+    const patch = url.includes("x54s-btds") ? { char_bldg_sf: String(sqft) } : url.includes("uzyt-m557") ? { mailed_tot: String(assessed) } : null
+    return patch ? fake(JSON.stringify((countyRows(url) as Array<Record<string, unknown>>).map(row => ({ ...row, ...patch }))), url, "application/json; charset=utf-8") : response
+  })
+})
+
+test("a zero subject assessment is still refused", async () => {
+  await withRuntimeFetch(async repo => {
+    expect((await produceNeutralReport({ orderId: "ord_zero_assessment", propertyPin: pin })).ok).toBe(false)
+    expect(repo.confirmed.size).toBe(0)
+  }, (url, response) => url.includes("uzyt-m557")
+    ? fake(JSON.stringify((countyRows(url) as Array<Record<string, unknown>>).map(row => row.pin === pin ? { ...row, mailed_tot: "0" } : row)), url, "application/json; charset=utf-8")
+    : response)
+})
+
+test("validated zero-match result is explained in the PDF and leaves a header-only CSV", async () => {
+  await withRuntimeFetch(async repo => {
+    const result = await produceNeutralReport({ orderId: "ord_zero_matches", propertyPin: pin })
+    expect(result.ok).toBe(true); if (!result.ok) return
+    const { write } = repo.confirmed.get(result.receipt.key)!
+    expect(JSON.parse(write.manifestJson).matchingPropertyCount).toBe(0)
+    const text = pdfText(write.pdf)
+    expect(text).toContain(squash("No matching properties were found."))
+    expect(text).toContain(squash("Matching properties listed: 0"))
+    expect(text).toContain(squash("rounded half up"))
+    expect(text).not.toContain(squash("Match 1 of"))
+    for (const heading of sectionHeadings) expect(text).toContain(squash(heading))
+    expect(write.csv.toString().trim().split("\r\n")).toHaveLength(1)
+  }, (url, response) => url.includes("x54s-btds")
+    ? fake(JSON.stringify((countyRows(url) as Array<Record<string, unknown>>).map(row => row.pin === other ? { ...row, char_bldg_sf: "2400" } : row)), url, "application/json; charset=utf-8")
+    : response)
+})
+
+test.each([
+  ["ot-neutral-records-report-pdf-csv/1.0.0", false],
+  ["ot-neutral-records-report-pdf-csv/1.1.0", false],
+  ["ot-neutral-records-report-pdf-csv/1.1.2", false],
+  ["ot-neutral-records-report-pdf-csv/1.0.1", false],
+  ["ot-neutral-records-report-pdf-csv/1.2.0", false],
+  ["", false],
+] as const)("stored template version %p replays: %p", async (templateVersion, accepted) => {
+  await withRuntimeFetch(async repo => {
+    const input = { orderId: "ord_template_replay", propertyPin: pin }
+    const first = await produceNeutralReport(input)
+    expect(first.ok).toBe(true); if (!first.ok) return
+    const key = first.receipt.key, stored = repo.confirmed.get(key)!
+    const manifestJson = JSON.stringify({ ...JSON.parse(stored.write.manifestJson), templateVersion })
+    const receipt = { ...stored.receipt, manifestSha256: createHash("sha256").update(manifestJson).digest("hex") }
+    repo.confirmed.set(key, { write: { ...stored.write, manifestJson }, receipt })
+    const forbidden = jest.fn()
+    ;(globalThis as any).fetch = forbidden
+    await expect(produceNeutralReport(input)).resolves.toEqual(accepted ? { ok: true, receipt } : { ok: false, blocker: "NEUTRAL_REPLAY_CONFLICT" })
+    expect(forbidden).not.toHaveBeenCalled()
+    expect(repo.quarantined.has(key)).toBe(!accepted)
+  })
+})
+
+test("legacy template bundle with altered PDF bytes still fails closed", async () => {
+  await withRuntimeFetch(async repo => {
+    const input = { orderId: "ord_legacy_tampered", propertyPin: pin }
+    const first = await produceNeutralReport(input)
+    expect(first.ok).toBe(true); if (!first.ok) return
+    const key = first.receipt.key, stored = repo.confirmed.get(key)!
+    const manifestJson = JSON.stringify({ ...JSON.parse(stored.write.manifestJson), templateVersion: "ot-neutral-records-report-pdf-csv/1.0.0" })
+    const pdf = Buffer.from(stored.write.pdf); pdf[0] ^= 1
+    repo.confirmed.set(key, { write: { ...stored.write, manifestJson, pdf }, receipt: { ...stored.receipt, manifestSha256: createHash("sha256").update(manifestJson).digest("hex") } })
+    await expect(produceNeutralReport(input)).resolves.toEqual({ ok: false, blocker: "NEUTRAL_REPLAY_CONFLICT" })
+    expect(repo.quarantined.has(key)).toBe(true)
+  })
 })
 
 test("commit-then-timeout with a wrong durable receipt quarantines and refuses", async () => {
