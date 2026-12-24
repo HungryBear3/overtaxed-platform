@@ -26,7 +26,7 @@ import { readNeutralOfficialBytesRuntime, verifyAndCopyNeutralEvidence } from "@
 import { NEUTRAL_REPORT_COMMERCE_POLICY, neutralBundleKey, neutralOrderReservationKey } from "@/lib/commerce/neutral-report-policy"
 
 export const NEUTRAL_REPORT_PRODUCER_VERSION = "ot-neutral-records-report/1.0.0"
-export const NEUTRAL_REPORT_TEMPLATE_VERSION = "ot-neutral-records-report-pdf-csv/1.0.0"
+export const NEUTRAL_REPORT_TEMPLATE_VERSION = "ot-neutral-records-report-pdf-csv/1.1.1"
 
 export type PublishedProration = {
   pinNumCards: string | null
@@ -140,7 +140,26 @@ function csvCell(value: unknown): string {
   return `"${text.replace(/"/g, '""')}"`
 }
 function csvPin(value: string): string { return csvCell(`'${value}`) }
-function fixed(value: number, places = 2): string { return value.toFixed(places) }
+function powerOfTen(exponent: number): bigint { return BigInt(`1${"0".repeat(exponent)}`) }
+/** Exact integer ratio for the decimal form of a nonnegative finite number. */
+function decimalRatio(value: number): [bigint, bigint] {
+  const [mantissa, exponent = "0"] = String(value).split("e")
+  const [whole, fraction = ""] = mantissa.split(".")
+  const scale = fraction.length - Number(exponent)
+  const digits = BigInt(whole + fraction)
+  return scale >= 0 ? [digits, powerOfTen(scale)] : [digits * powerOfTen(-scale), BigInt(1)]
+}
+/** Rounds half up once, from the original operands, so no floating-point quotient or prior rounding is involved. */
+export function assessedPerSqftDisplay(assessedTotal: number, buildingSqft: number, places: 2 | 4): string {
+  if (!Number.isFinite(assessedTotal) || assessedTotal < 0 || !Number.isFinite(buildingSqft) || buildingSqft <= 0) throw new RangeError("INVALID_ASSESSED_RATE_INPUT")
+  const [assessedNumerator, assessedDenominator] = decimalRatio(assessedTotal)
+  const [sqftNumerator, sqftDenominator] = decimalRatio(buildingSqft)
+  const numerator = assessedNumerator * sqftDenominator * powerOfTen(places)
+  const denominator = assessedDenominator * sqftNumerator
+  const two = BigInt(2)
+  const digits = ((two * numerator + denominator) / (two * denominator)).toString().padStart(places + 1, "0")
+  return `${digits.slice(0, -places)}.${digits.slice(-places)}`
+}
 function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`
   if (value && typeof value === "object") return `{${Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`
@@ -267,18 +286,21 @@ function formatNeutralReportContent(input: NeutralReportInputs): NeutralReportCo
   }
 
   const header = ["pin", "address", "neighborhood", "property_class", "residential_subtype", "building_sqft", "year_built", "assessed_total", "assessed_per_sqft"]
-  const csvRows = attached.valued.map(row => [csvPin(row.pin), ...[input.addresses.get(row.pin), row.neighborhoodCode, row.propertyClass, row.residentialSubtype, row.buildingSqft, row.yearBuilt, row.assessedTotalValue, fixed(row.assessedPerSqft, 4)].map(csvCell)].join(","))
+  const csvRows = attached.valued.map(row => [csvPin(row.pin), ...[input.addresses.get(row.pin), row.neighborhoodCode, row.propertyClass, row.residentialSubtype, row.buildingSqft, row.yearBuilt, row.assessedTotalValue, assessedPerSqftDisplay(row.assessedTotalValue, row.buildingSqft, 4)].map(csvCell)].join(","))
   const csv = [header.map(csvCell).join(","), ...csvRows].join("\r\n") + "\r\n"
 
   const lines: string[] = [
-    "OVERTAXED IL - COOK COUNTY ASSESSMENT RECORDS & MATCHING PROPERTY REPORT",
-    "=======================================================================",
-    "",
-    "This report compiles official records and applies a published, non-directional matching filter.",
+    "Start with your home, then see which nearby records match it. We use the same rules for every property.",
     "It does not decide appeal eligibility, value property, estimate savings, recommend filing, or predict an outcome.",
     "",
     `Prepared: ${input.generatedAt}`,
-    `Order reference: ${clean(input.orderId)}`,
+    "",
+    "HOW TO READ THIS REPORT",
+    "Check your home in section 1, the rules in section 2 and your matches in section 3.",
+    "See section 4 for filing dates and sections 5-6 for sources and preparation details.",
+    "Assessed value per square foot is the assessed total divided by building area. It is not a tax bill or tax rate, not a market value or sale price, and not a savings estimate.",
+    "Rates are rounded half up from the original values: 2 decimals in the PDF, 4 in the CSV.",
+    "A higher or lower figure than another property's does not by itself show that an assessment is right or wrong.",
     "",
     "1. SUBJECT PROPERTY - OFFICIAL RECORDS",
     `PIN: ${clean(subject.pin)}`,
@@ -287,25 +309,47 @@ function formatNeutralReportContent(input: NeutralReportInputs): NeutralReportCo
     `Tax year / assessment stage: ${subject.taxYear} / ${clean(subject.assessmentStage)}`,
     `Neighborhood / class / type: ${clean(subject.neighborhoodCode)} / ${clean(subject.propertyClass)} / ${clean(subject.residentialSubtype)}`,
     `Building area / year built: ${subject.buildingSqft.toLocaleString("en-US")} sq ft / ${subject.yearBuilt}`,
-    `Assessed total / arithmetic: $${subject.assessedTotalValue.toLocaleString("en-US")} / ${subject.buildingSqft.toLocaleString("en-US")} sq ft = $${fixed(subject.assessedTotalValue / subject.buildingSqft)} per sq ft`,
+    `Assessed total / arithmetic: $${subject.assessedTotalValue.toLocaleString("en-US")} / ${subject.buildingSqft.toLocaleString("en-US")} sq ft = $${assessedPerSqftDisplay(subject.assessedTotalValue, subject.buildingSqft, 2)} per sq ft`,
     `Published card count: ${input.subjectProration.pinNumCards ?? "not published"}`,
     `Published tieback key PIN: ${clean(input.subjectProration.tiebackKeyPin) || "not published"}`,
     `Published tieback proration rate: ${input.subjectProration.tiebackProrationRate ?? "not published"}`,
     `Published card proration rate: ${input.subjectProration.cardProrationRate ?? "not published"}`,
-    "Proration disclosure: the public transformation uses COALESCE for card proration, so a published 0 cannot distinguish a recorded zero from a missing source value. This report does not infer which it is.",
+    "A published card proration of 0 can mean either zero or a missing value. The county data does not distinguish the two.",
     "",
     "2. MATCHING FILTER",
-    `Rule: ${NON_DIRECTIONAL_RULE_ID}`,
+    "How the matches were chosen:",
     `Same neighborhood, exact class and residence type, building area within ${SQFT_TOLERANCE * 100}%, and year built within ${YEAR_BUILT_TOLERANCE} years.`,
     "Every candidate record satisfying the filter is included. Assessed value is attached only after selection and never ranks or removes a match.",
     `Candidate records evaluated: ${input.candidatePool.length}; matching properties listed: ${attached.valued.length}.`,
     "",
     "3. MATCHING PROPERTIES AND VISIBLE ARITHMETIC",
   ]
-  for (const row of attached.valued) lines.push(`${row.pin} | ${clean(input.addresses.get(row.pin))} | ${row.buildingSqft} sq ft | ${row.yearBuilt} | $${row.assessedTotalValue} / ${row.buildingSqft} = $${fixed(row.assessedPerSqft)} per sq ft`)
+  attached.valued.forEach((row, index) => lines.push(`Match ${index + 1} of ${attached.valued.length}: PIN ${row.pin} | ${clean(input.addresses.get(row.pin))} | ${row.buildingSqft} sq ft | Year built ${row.yearBuilt} | $${row.assessedTotalValue} / ${row.buildingSqft} = $${assessedPerSqftDisplay(row.assessedTotalValue, row.buildingSqft, 2)} per sq ft`))
+  // Reached only after every record, source, value and address check above has passed.
+  if (attached.valued.length === 0) lines.push(
+    "No matching properties were found.",
+    `No other property among the ${input.candidatePool.length} candidate records evaluated met every part of the filter in section 2.`,
+    "This is the complete filter result, not a missing section. It does not show that the assessment is right or wrong.",
+  )
   lines.push("", "No median, relative gap, merits threshold, or conclusion is applied.", "", "4. OFFICIAL FILING WINDOW", `Status: ${deadline.status}; last filing date: ${clean(deadline.closeDate) || "not published"}`, "Records only. No appeal is filed with this purchase.", `Source: ${clean(deadline.sourceName)} - ${clean(deadline.sourceUrl)}`, `Retrieved: ${deadline.retrievedAt}`, "", "5. SOURCE RECEIPTS")
   for (const source of sources) lines.push(`${clean(source.datasetTitle)} (${clean(source.datasetId)})`, `  ${clean(source.url)}`, `  retrieved ${source.retrievedAt}`, `  content sha256 ${source.contentSha256 ?? "not available from source"}`)
-  lines.push("", "6. PROVENANCE MANIFEST", canonicalJson(manifest), "")
+  // Explicit customer allowlist. Never serialize the private manifest into the PDF.
+  lines.push(
+    "",
+    "6. PROVENANCE MANIFEST",
+    "This section summarizes how the report was prepared. The fingerprints are SHA-256 values that can be used to check that the underlying records have not changed.",
+    `Report producer: ${manifest.producerVersion}`,
+    `Report template: ${manifest.templateVersion}`,
+    `Prepared: ${manifest.generatedAt}`,
+    `Subject PIN: ${manifest.subjectPin}`,
+    `Matching rule: ${manifest.selectionRuleId}`,
+    `Candidate records evaluated: ${manifest.candidateCount}`,
+    `Matching properties listed: ${manifest.matchingPropertyCount}`,
+    `Official source receipts: ${manifest.sources.length} (listed in section 5)`,
+    `Candidate pool fingerprint: ${manifest.candidatePoolSha256}`,
+    `Property data fingerprint: ${manifest.dataEvidenceSha256}`,
+    `Filing window fingerprint: ${manifest.deadlineEvidenceSha256}`,
+  )
   return { ok: true, text: lines.join("\n"), csv, manifest }
 }
 
