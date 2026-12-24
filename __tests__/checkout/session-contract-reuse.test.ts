@@ -47,6 +47,18 @@ function matchesWhere(row: OrderRow, where: Record<string, unknown>): boolean {
   })
 }
 
+const mockReserve = jest.fn()
+jest.mock("@/lib/commerce/neutral-checkout-runtime", () => ({
+  loadNeutralCheckoutOfficialProperty: async () => ({ property: { synthetic: true } }),
+  neutralDeadlineEvidence: () => ({}), neutralAdmissionSha256: () => "a".repeat(64),
+  reserveNeutralCheckout: () => mockReserve(), abandonNeutralCheckout: async () => false,
+  intendNeutralCheckout: async () => "synthetic-attempt", observeNeutralCheckout: async () => true,
+}))
+jest.mock("@/lib/commerce/neutral-checkout-gate", () => ({
+  ...jest.requireActual("@/lib/commerce/neutral-checkout-gate"),
+  evaluateNeutralCheckout: ({property}: {property: {synthetic?:boolean}}) => ({allowed: property.synthetic === true}),
+}))
+
 jest.mock("stripe", () => {
   const create = jest.fn(async (_params: Record<string, unknown>, options?: { idempotencyKey?: string }) => {
     const id = `cs_contract_${++createCount}`
@@ -501,5 +513,353 @@ describe("POST /api/checkout/session server-authoritative OT contract reuse", ()
     // release would find half-formed rows waiting to be reused.
     expect(state.orders.size).toBe(0)
     expect(stripeModule.__create).not.toHaveBeenCalled()
+  })
+
+  it.each(["refusal", "throw"])("neutral reservation %s before claim leaves a retryable pending order", async failure => {
+    const prior = process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED
+    process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED = "true"
+    mockPolicy.version = null
+    if (failure === "throw") mockReserve.mockRejectedValueOnce(new Error("reservation unavailable"))
+    else mockReserve.mockResolvedValueOnce({ok: false})
+    mockReserve.mockResolvedValueOnce({ok: true})
+    try {
+      const first = await postT2("11111111-1111-4111-8111-111111111111")
+      expect(first.status).toBe(503)
+      expect(stripeModule.__create).not.toHaveBeenCalled()
+      expect(Array.from(state.orders.values())[0].status).toBe("CHECKOUT_PENDING")
+      const next = await postT2("22222222-2222-4222-8222-222222222222")
+      expect(next.status).toBe(200)
+      expect(mockReserve).toHaveBeenCalledTimes(2)
+      expect(state.orders.size).toBe(1)
+      expect(stripeModule.__create).toHaveBeenCalledTimes(1)
+    } finally {
+      mockReserve.mockReset()
+      if (prior === undefined) delete process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED
+      else process.env.OT_NEUTRAL_REPORT_CHECKOUT_ENABLED = prior
+    }
+  })
+
+  it("recovers a lost provider response under a different nonce without a second payable session", async () => {
+    type CreateFn = (params: Record<string, unknown>, options?: { idempotencyKey?: string }) => Promise<{ id: string; url: string }>
+    const realCreate = stripeModule.__create.getMockImplementation() as CreateFn
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => undefined)
+    const committedParams = new Map<string, string>()
+    let responseLost = false
+
+    // Provider-side idempotency: a known key replays its session, and the same
+    // key with different parameters is refused. The first response is lost
+    // only AFTER the provider has committed the session.
+    stripeModule.__create.mockImplementation((async (params, options) => {
+      const key = options?.idempotencyKey
+      if (!key) throw new Error("checkout creation must carry an idempotency key")
+      const serialized = JSON.stringify(params)
+      const existing = Array.from(state.stripeSessions.values()).find((session) => session.idempotencyKey === key)
+      if (existing) {
+        if (committedParams.get(key) !== serialized) throw new Error("idempotency_error: parameters differ")
+        return { id: String(existing.id), url: String(existing.url) }
+      }
+      const created = await realCreate(params, options)
+      committedParams.set(key, serialized)
+      if (!responseLost) {
+        responseLost = true
+        throw new Error("simulated connection reset after provider commit")
+      }
+      return created
+    }) as CreateFn)
+
+    try {
+      const first = await postT2("11111111-1111-4111-8111-111111111111")
+      expect(first.status).toBe(502)
+      expect(await first.json()).toMatchObject({ code: "CHECKOUT_PROVIDER_ERROR" })
+      expect(stripeModule.__create).toHaveBeenCalledTimes(1)
+      expect(state.stripeSessions.size).toBe(1)
+      expect(state.orders.size).toBe(1)
+
+      const [contractKey, failedOrder] = Array.from(state.orders.entries())[0]
+      const orderId = failedOrder.id
+      expect(failedOrder.status).toBe("CHECKOUT_FAILED")
+      expect(failedOrder.stripeSessionId ?? null).toBeNull()
+      const committed = Array.from(state.stripeSessions.values())[0]
+
+      nowMs += 5000
+      jest.setSystemTime(nowMs)
+      const second = await postT2("88888888-8888-4888-8888-888888888888")
+      expect(second.status).toBe(200)
+      expect(await second.json()).toEqual({ url: committed.url })
+
+      expect(stripeModule.__create).toHaveBeenCalledTimes(2)
+      expect(stripeModule.__create.mock.calls[1]).toEqual(stripeModule.__create.mock.calls[0])
+      expect(stripeModule.__create.mock.calls[0][1]).toEqual({ idempotencyKey: `ot:${contractKey}:0` })
+      expect(createCount).toBe(1)
+      expect(Array.from(state.stripeSessions.values()).filter((session) => session.status === "open")).toHaveLength(1)
+      expect(state.orders.size).toBe(1)
+      expect(state.orders.get(contractKey)).toMatchObject({
+        id: orderId,
+        checkoutKey: "11111111-1111-4111-8111-111111111111",
+        attempt: 0,
+        status: "CHECKOUT_CREATED",
+        stripeSessionId: committed.id,
+      })
+    } finally {
+      stripeModule.__create.mockImplementation(realCreate)
+      errorSpy.mockRestore()
+    }
+  })
+
+  it.each(["CHECKOUT_FAILED", "CHECKOUT_CREATING"])("binds the expiry before the provider call and replays it from %s", async (retryStatus) => {
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => undefined)
+    let rowAtCreate: OrderRow | null = null
+    stripeModule.__create.mockImplementationOnce(async () => {
+      rowAtCreate = { ...Array.from(state.orders.values())[0] }
+      throw new Error("simulated lost response")
+    })
+
+    try {
+      const first = await postT2("11111111-1111-4111-8111-111111111111")
+      expect(first.status).toBe(502)
+      const firstParams = stripeModule.__create.mock.calls[0][0] as { expires_at: number }
+      const boundExpiry = new Date(firstParams.expires_at * 1000)
+      expect(rowAtCreate).toMatchObject({ status: "CHECKOUT_CREATING", checkoutSessionExpiresAt: boundExpiry })
+
+      const order = Array.from(state.orders.values())[0]
+      nowMs += 5 * 60 * 1000
+      jest.setSystemTime(nowMs)
+      order.status = retryStatus
+      order.updatedAt = new Date(nowMs - 20 * 60 * 1000)
+
+      const second = await postT2("22222222-2222-4222-8222-222222222222")
+      expect(second.status).toBe(200)
+      expect(stripeModule.__create).toHaveBeenCalledTimes(2)
+      expect(stripeModule.__create.mock.calls[1]).toEqual(stripeModule.__create.mock.calls[0])
+      expect(order).toMatchObject({ status: "CHECKOUT_CREATED", attempt: 0, checkoutSessionExpiresAt: boundExpiry })
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
+  it.each([
+    { label: "failed attempt whose bound expiry has passed", status: "CHECKOUT_FAILED", expired: true },
+    { label: "stale creating attempt whose bound expiry has passed", status: "CHECKOUT_CREATING", expired: true },
+    { label: "legacy failed attempt with no recorded expiry", status: "CHECKOUT_FAILED", expired: false },
+    { label: "legacy stale creating attempt with no recorded expiry", status: "CHECKOUT_CREATING", expired: false },
+  ])("refuses a $label without claiming it or calling the provider", async ({ status, expired }) => {
+    const { prisma: db } = jest.requireMock("@/lib/db") as { prisma: { oTOrder: { updateMany: jest.Mock } } }
+    const first = await postT2("11111111-1111-4111-8111-111111111111")
+    expect(first.status).toBe(200)
+
+    const [contractKey, order] = Array.from(state.orders.entries())[0]
+    order.status = status
+    order.stripeSessionId = null
+    order.checkoutSessionExpiresAt = expired ? new Date(nowMs - 1000) : null
+    order.updatedAt = new Date(nowMs - 20 * 60 * 1000)
+    const before = { ...order }
+    stripeModule.__create.mockClear()
+    db.oTOrder.updateMany.mockClear()
+
+    const retry = await postT2("22222222-2222-4222-8222-222222222222")
+    expect(retry.status).toBe(409)
+    const body = await retry.json()
+    expect(body).toMatchObject({ code: "CHECKOUT_STATE_UNRESOLVED" })
+    expect(body).not.toHaveProperty("url")
+    expect(stripeModule.__create).not.toHaveBeenCalled()
+    expect(db.oTOrder.updateMany).not.toHaveBeenCalled()
+    expect(state.orders.get(contractKey)).toEqual(before)
+    expect(state.orders.size).toBe(1)
+  })
+
+  it("binds a new expiry only for the new attempt after a confirmed expired session", async () => {
+    const first = await postT2("11111111-1111-4111-8111-111111111111")
+    expect(first.status).toBe(200)
+    const order = Array.from(state.orders.values())[0]
+    state.stripeSessions.get(String(order.stripeSessionId))!.status = "expired"
+    nowMs += 60_000
+    jest.setSystemTime(nowMs)
+
+    const second = await postT2("22222222-2222-4222-8222-222222222222")
+    expect(second.status).toBe(200)
+    const [firstCall, secondCall] = stripeModule.__create.mock.calls as Array<[{ expires_at: number }, { idempotencyKey: string }]>
+    expect(secondCall[0].expires_at).toBe(firstCall[0].expires_at + 60)
+    expect(secondCall[1].idempotencyKey).toMatch(/:1$/)
+    expect(order.attempt).toBe(1)
+    expect(order.checkoutSessionExpiresAt).toEqual(new Date(secondCall[0].expires_at * 1000))
+  })
+
+  it("keeps the same key and expiry, and never a second session, when a retry carries different GA identifiers", async () => {
+    type CreateFn = (params: Record<string, unknown>, options?: { idempotencyKey?: string }) => Promise<{ id: string; url: string }>
+    const realCreate = stripeModule.__create.getMockImplementation() as CreateFn
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => undefined)
+    let committed: { key?: string; params: string; result: { id: string; url: string } } | null = null
+    stripeModule.__create.mockImplementation((async (params, options) => {
+      if (committed && committed.key === options?.idempotencyKey) {
+        if (committed.params !== JSON.stringify(params)) throw new Error("idempotency_error: parameters differ")
+        return committed.result
+      }
+      const result = await realCreate(params, options)
+      committed = { key: options?.idempotencyKey, params: JSON.stringify(params), result }
+      throw new Error("simulated lost response")
+    }) as CreateFn)
+
+    try {
+      const first = await postT2("11111111-1111-4111-8111-111111111111", { gaClientId: "1234567890.1234567890" })
+      expect(first.status).toBe(502)
+      await postT2("22222222-2222-4222-8222-222222222222", { gaClientId: "9876543210.1234567890" })
+
+      const [firstCall, secondCall] = stripeModule.__create.mock.calls
+      expect(stripeModule.__create).toHaveBeenCalledTimes(2)
+      expect(secondCall[1]).toEqual(firstCall[1])
+      expect(secondCall[0].expires_at).toBe(firstCall[0].expires_at)
+      expect(createCount).toBe(1)
+      expect(state.stripeSessions.size).toBe(1)
+      expect(Array.from(state.orders.values())[0].attempt).toBe(0)
+    } finally {
+      stripeModule.__create.mockImplementation(realCreate)
+      errorSpy.mockRestore()
+    }
+  })
+
+  it.each(["error", "success"])("does not finalize after a same-attempt takeover (%s)", async outcome => {
+    const spy = jest.spyOn(console, "error").mockImplementation(() => undefined)
+    stripeModule.__create.mockImplementationOnce(async () => {
+      const order = Array.from(state.orders.values())[0]
+      order.updatedAt = new Date(nowMs + 1200000)
+      if (outcome === "error") throw new Error("lost lease")
+      return { id: "cs_synthetic_old", url: "https://example.invalid/old" }
+    })
+    try {
+      const result = await postT2("11111111-1111-4111-8111-111111111111")
+      expect(result.status).toBe(500)
+      expect(await result.json()).toMatchObject({ code: "CHECKOUT_STATE_UNRESOLVED" })
+      expect(Array.from(state.orders.values())[0].status).toBe("CHECKOUT_CREATING")
+    } finally { spy.mockRestore() }
+  })
+
+  it("does not let a stale owner's late failure overwrite a newer attempt", async () => {
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => undefined)
+    stripeModule.__create.mockImplementationOnce(async () => {
+      Array.from(state.orders.values())[0].attempt = 1
+      throw new Error("simulated late failure")
+    })
+
+    try {
+      const stale = await postT2("11111111-1111-4111-8111-111111111111")
+      expect(stale.status).toBe(500)
+      expect(await stale.json()).toMatchObject({ code: "CHECKOUT_STATE_UNRESOLVED" })
+      expect(Array.from(state.orders.values())[0]).toMatchObject({ status: "CHECKOUT_CREATING", attempt: 1 })
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
+  it.each<{ label: string; lookup: () => Promise<unknown>; status: number; code: string }>([
+    { label: "returns no session", lookup: async () => null, status: 409, code: "CHECKOUT_ALREADY_STARTED" },
+    {
+      label: "returns an unrecognized status",
+      lookup: async () => ({ status: "unknown", url: "https://checkout.stripe.test/unknown" }),
+      status: 409,
+      code: "CHECKOUT_ALREADY_STARTED",
+    },
+    {
+      label: "loses its transport",
+      lookup: async () => { throw new Error("simulated provider lookup failure") },
+      status: 502,
+      code: "CHECKOUT_PROVIDER_ERROR",
+    },
+  ])("holds the bound session when the provider lookup $label", async ({ lookup, status, code }) => {
+    const { __retrieveSession: retrieveSession } = jest.requireMock("stripe") as { __retrieveSession: jest.Mock }
+    const { prisma: db } = jest.requireMock("@/lib/db") as { prisma: { oTOrder: { updateMany: jest.Mock } } }
+    const realRetrieve = retrieveSession.getMockImplementation() as (id: string) => Promise<unknown>
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => undefined)
+
+    try {
+      const first = await postT2("11111111-1111-4111-8111-111111111111")
+      expect(first.status).toBe(200)
+      const { url } = await first.json()
+      const [contractKey, order] = Array.from(state.orders.entries())[0]
+      const before = { ...order }
+      retrieveSession.mockClear()
+      db.oTOrder.updateMany.mockClear()
+      retrieveSession.mockImplementation(lookup)
+
+      const held = await postT2("99999999-9999-4999-8999-999999999999")
+      expect(held.status).toBe(status)
+      const body = await held.json()
+      expect(body).toMatchObject({ code })
+      expect(body).not.toHaveProperty("url")
+      expect(retrieveSession).toHaveBeenCalledTimes(1)
+      expect(retrieveSession).toHaveBeenCalledWith(before.stripeSessionId)
+      expect(db.oTOrder.updateMany).not.toHaveBeenCalled()
+      expect(state.orders.get(contractKey)).toEqual(before)
+      expect(stripeModule.__create).toHaveBeenCalledTimes(1)
+
+      // Once the provider answers again, the original session is reused.
+      retrieveSession.mockImplementation(realRetrieve)
+      const recovered = await postT2("99999999-9999-4999-8999-999999999999")
+      expect(recovered.status).toBe(200)
+      expect(await recovered.json()).toEqual({ url })
+      expect(retrieveSession).toHaveBeenCalledTimes(2)
+      expect(stripeModule.__create).toHaveBeenCalledTimes(1)
+      expect(state.stripeSessions.size).toBe(1)
+      expect(state.orders.size).toBe(1)
+    } finally {
+      retrieveSession.mockImplementation(realRetrieve)
+      errorSpy.mockRestore()
+    }
+  })
+
+  it.each(["PAID", "PAID_RECOVERY_REQUIRED"])("refuses a %s order replay under the same or a different nonce without contacting checkout sessions", async (paidStatus) => {
+    const { __retrieveSession: retrieveSession } = jest.requireMock("stripe") as { __retrieveSession: jest.Mock }
+    const { prisma: db } = jest.requireMock("@/lib/db") as { prisma: { oTOrder: { updateMany: jest.Mock } } }
+    const originalNonce = "11111111-1111-4111-8111-111111111111"
+    const first = await postT2(originalNonce)
+    expect(first.status).toBe(200)
+
+    const [contractKey, order] = Array.from(state.orders.entries())[0]
+    order.status = paidStatus
+    const session = state.stripeSessions.get(String(order.stripeSessionId))
+    expect(session).toBeDefined()
+    session!.status = "complete"
+    const before = { ...order }
+    retrieveSession.mockClear()
+    db.oTOrder.updateMany.mockClear()
+
+    for (const nonce of [originalNonce, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"]) {
+      const replay = await postT2(nonce)
+      expect(replay.status).toBe(409)
+      const body = await replay.json()
+      expect(body).toMatchObject({ code: "ORDER_ALREADY_PAID" })
+      expect(body).not.toHaveProperty("url")
+    }
+
+    expect(stripeModule.__create).toHaveBeenCalledTimes(1)
+    expect(retrieveSession).not.toHaveBeenCalled()
+    expect(db.oTOrder.updateMany).not.toHaveBeenCalled()
+    expect(state.orders.size).toBe(1)
+    expect(state.orders.get(contractKey)).toEqual(before)
+    expect(state.stripeSessions.size).toBe(1)
+    expect(Array.from(state.stripeSessions.values()).filter((candidate) => candidate.status === "open")).toHaveLength(0)
+  })
+
+  it("does not reopen checkout when the provider session is complete but the order is not yet marked paid", async () => {
+    const { __retrieveSession: retrieveSession } = jest.requireMock("stripe") as { __retrieveSession: jest.Mock }
+    const first = await postT2("11111111-1111-4111-8111-111111111111")
+    expect(first.status).toBe(200)
+
+    const [contractKey, order] = Array.from(state.orders.entries())[0]
+    const session = state.stripeSessions.get(String(order.stripeSessionId))
+    expect(session).toBeDefined()
+    session!.status = "complete"
+    const before = { ...order }
+    retrieveSession.mockClear()
+
+    const replay = await postT2("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+    expect(replay.status).toBe(409)
+    const body = await replay.json()
+    expect(body).toMatchObject({ code: "CHECKOUT_ALREADY_STARTED" })
+    expect(body).not.toHaveProperty("url")
+    expect(retrieveSession).toHaveBeenCalledTimes(1)
+    expect(stripeModule.__create).toHaveBeenCalledTimes(1)
+    expect(state.orders.size).toBe(1)
+    expect(state.orders.get(contractKey)).toEqual(before)
+    expect(state.stripeSessions.size).toBe(1)
   })
 })
