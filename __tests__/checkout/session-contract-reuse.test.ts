@@ -59,7 +59,7 @@ jest.mock("@/lib/commerce/neutral-checkout-runtime", () => ({
     payload:{version:1,calendar:{at:"2026-11-06T18:00:00.000Z"},pages:[]},
   }}),
   neutralDeadlineEvidence: () => ({}), neutralAdmissionSha256: () => "a".repeat(64),
-  reserveNeutralCheckout: (input:unknown) => mockReserve(input), abandonNeutralCheckout: async () => false,
+  reserveNeutralCheckout: async (input:unknown) => ({evidenceExpiresAt:nowMs+86400000,...await mockReserve(input)}), abandonNeutralCheckout: async () => false,
   intendNeutralCheckout: () => mockIntent(), observeNeutralCheckout: async () => true,
 }))
 
@@ -543,6 +543,18 @@ describe("POST /api/checkout/session server-authoritative OT contract reuse", ()
       expect(await response.json()).toMatchObject({code:failure==="source"?"RECORDS_UNAVAILABLE":"CHECKOUT_INTENT_UNAVAILABLE"})
       expect(stripeModule.__create).not.toHaveBeenCalled()
       if(failure==="intent")expect((await postT2(id,{recordsOnly:true})).status).toBe(200)
+    } finally {process.env=prior;mockReserve.mockReset()}
+  })
+
+  it.each([60,170])("bounds dated session against winning capture with %i minutes remaining",async minutes=>{
+    const prior=process.env
+    process.env={...prior,OT_NEUTRAL_REPORT_CHECKOUT_ENABLED:"true",OT_RECORDS_YEAR_ROUND:"true",OT_NEUTRAL_REPORT_ACTIVE:"1",OT_NEUTRAL_REPORT_PRODUCTION_ENABLED:"true"}
+    armWindow(-1)
+    mockReserve.mockResolvedValueOnce({ok:true,evidenceExpiresAt:nowMs+minutes*60000})
+    try {
+      const res=await postT2("11111111-1111-4111-8111-111111111111",{recordsOnly:true})
+      if(minutes===60){ expect(res.status).toBe(409);expect(stripeModule.__create).not.toHaveBeenCalled() }
+      else {expect(res.status).toBe(200);expect(stripeModule.__create.mock.calls[0][0].expires_at).toBe(Math.floor(nowMs/1000)+3000)}
     } finally {process.env=prior;mockReserve.mockReset()}
   })
 

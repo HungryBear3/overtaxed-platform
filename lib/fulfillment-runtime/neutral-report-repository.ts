@@ -127,7 +127,7 @@ export async function reserveNeutralCheckoutOrder(input: { capture?: import("./n
         ON CONFLICT ("order_id") DO NOTHING RETURNING "id","order_id" AS "orderId","reservation_key" AS "reservationKey","property_fingerprint" AS "propertyFingerprint","status"::text AS "status","bundle_sha256" AS "bundleSha256","private_references" AS "privateReferences"`)
       const row = inserted[0] ?? (await tx.$queryRaw<Row[]>(Prisma.sql`SELECT "id","order_id" AS "orderId","reservation_key" AS "reservationKey","property_fingerprint" AS "propertyFingerprint","status"::text AS "status","bundle_sha256" AS "bundleSha256","private_references" AS "privateReferences" FROM "ot_neutral_report_reservation" WHERE "order_id"=${input.orderId} FOR UPDATE`))[0]
       if (!row || row.reservationKey!==key || row.propertyFingerprint!==propertyFingerprint || row.status!=="RESERVED") return { ok:false as const, blocker:"NEUTRAL_RESERVATION_CONFLICT" }
-      if(input.capture) await bindCapture(tx,row.id,input,input.capture)
+      if(input.capture) return {ok:true as const,evidenceExpiresAt:await bindCapture(tx,row.id,input,input.capture)}
       return { ok:true as const }
     })
   } catch (error) {

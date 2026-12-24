@@ -858,6 +858,7 @@ export async function POST(req: NextRequest) {
 
   let orderId: string | null = null
   let claimedCheckoutContract: Record<string, unknown> | null = null
+  let evidenceCutoff: number | null = null
   let neutralAttemptId: string | null = null
   /** The attempt this request claimed, so a late failure cannot touch a newer one. */
   let claimedLease: { attempt: number; updatedAt: Date; checkoutSessionExpiresAt: Date } | null = null
@@ -1021,7 +1022,10 @@ export async function POST(req: NextRequest) {
       try {
         const { reserveNeutralCheckout } = await import("@/lib/commerce/neutral-checkout-runtime")
         const reserved = await reserveNeutralCheckout({ orderId: order.id, propertyPin: snapshot.pin, ...neutralEvidence })
-        if (!reserved.ok) {
+        if (reserved.ok && "evidenceExpiresAt" in reserved && Number.isSafeInteger(reserved.evidenceExpiresAt)) {
+          // Hold two hours for generation after the latest permitted payment.
+          evidenceCutoff = Math.floor(Number(reserved.evidenceExpiresAt)/1000) - 7200
+        } else {
           // No provider claim here. Preserve the pending or concurrently advanced row and any reservation for reconciliation.
           return NextResponse.json({ error: "Checkout is temporarily unavailable.", code: "NEUTRAL_RESERVATION_UNAVAILABLE" }, { status: 503 })
         }
@@ -1136,10 +1140,13 @@ export async function POST(req: NextRequest) {
     // `stripeSessionExpiry` so it has unit coverage; behind a three-business-day
     // floor it is no longer reachable on the T2 path, and it is retained as
     // defence in depth rather than deleted.
+    const checkoutNow=Date.now()
+    const remaining=evidenceCutoff===null ? STRIPE_MAX_CHECKOUT_SECONDS : evidenceCutoff-Math.floor(checkoutNow/1000)
+    if (remaining < STRIPE_MIN_CHECKOUT_SECONDS+60) return NextResponse.json({code:"RECORDS_UNAVAILABLE",error:"These records are too old for a new checkout. Contact support."},{status:409})
     const sessionExpiry = stripeSessionExpiry({
       closeDate: snapshot.closeDate,
-      now: Date.now(),
-      maxSeconds: STRIPE_MAX_CHECKOUT_SECONDS,
+      now: checkoutNow,
+      maxSeconds: Math.min(remaining,STRIPE_MAX_CHECKOUT_SECONDS),
       minSeconds: STRIPE_MIN_CHECKOUT_SECONDS,
       unboundedByWindow: dated || Boolean(approvedNoticeOrder),
     })

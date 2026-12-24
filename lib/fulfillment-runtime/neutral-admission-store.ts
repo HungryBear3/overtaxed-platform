@@ -18,14 +18,15 @@ export async function bindCapture(tx:NeutralDbExecutor,id:string,input:Deposit,p
     ON CONFLICT DO NOTHING`)
   // Concurrent buyers/retries can acquire the same content at different instants.
   // The winner's bytes and timestamps remain authoritative. Never update on join.
-  const rows=await tx.$queryRaw<{id:string}[]>(Prisma.sql`SELECT r.id FROM public.ot_neutral_report_reservation r
+  const rows=await tx.$queryRaw<{id:string;oldest:Date}[]>(Prisma.sql`SELECT r.id, LEAST(r.official_oldest_retrieved_at,r.deadline_retrieved_at) AS oldest FROM public.ot_neutral_report_reservation r
     JOIN public.ot_admission_capture c ON c.reservation_id=r.id AND c.admission_sha256=r.admission_sha256
     WHERE r.id=${id} AND r.order_id=${input.orderId} AND r.status='RESERVED'
       AND r.source_content_sha256=${input.sourceContentSha256} AND r.deadline_identity_sha256=${input.deadlineIdentitySha256}
       AND r.official_oldest_retrieved_at >= clock_timestamp()-interval '24 hours'
       AND r.deadline_retrieved_at >= clock_timestamp()-interval '24 hours'
       AND (r.admission_sha256<>${input.admissionSha256} OR c.payload=${serialized})`)
-  if(rows.length!==1) throw new Error("Capture binding conflict")
+  if(rows.length!==1 || !Number.isFinite(rows[0].oldest?.getTime())) throw new Error("Capture binding conflict")
+  return rows[0].oldest.getTime()+86_400_000
 }
 export async function readCapture(db: Pick<NeutralDbExecutor,"$queryRaw">,a:NeutralOrderAuthority) {
   const rows=await db.$queryRaw<{payload:string}[]>(Prisma.sql`SELECT c.payload FROM public.ot_admission_capture c

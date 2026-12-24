@@ -45,6 +45,7 @@ test("reservation and immutable evidence have one commit boundary",async()=>{
       try {
         const result=await reserveNeutralCheckoutOrder(value,{db})
         await client.query("COMMIT")
+        if(result.ok) expect(result.evidenceExpiresAt).toBe(Date.parse(value.officialOldestRetrievedAt)+86400000)
         return result.ok
       }catch(error){await client.query("ROLLBACK"); throw error}
     }
