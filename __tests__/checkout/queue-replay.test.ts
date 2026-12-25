@@ -39,6 +39,48 @@ function worker(kind: string, revision: number) {
   } }
 }
 
+test('duplicate create preserves exact history, readability and appendability', async () => {
+  const queue = new OfflineAssessorQueue(path)
+  expect(await queue.apply(0, enqueue(), review)).toMatchObject({ accepted: true, revision: 1 })
+  const bytes = readFileSync(path), snapshot = await queue.read()
+  expect(() => OfflineAssessorQueue.create(path)).toThrow('offline queue hold')
+  expect(readFileSync(path)).toEqual(bytes)
+  expect(existsSync(path + '.lock')).toBe(false)
+  const restarted = new OfflineAssessorQueue(path)
+  expect(await restarted.read()).toEqual(snapshot)
+  expect(await restarted.apply(1, handoff())).toMatchObject({ accepted: true, revision: 2 })
+  expect(readFileSync(path).subarray(0, bytes.length)).toEqual(bytes)
+  expect((await new OfflineAssessorQueue(path).read()).revision).toBe(2)
+})
+
+test('duplicate create leaves a pre-existing lock and exact history untouched', async () => {
+  expect(await new OfflineAssessorQueue(path).apply(0, enqueue(), review)).toMatchObject({ accepted: true })
+  const bytes = readFileSync(path), lockBytes = Buffer.from('synthetic other owner\n')
+  writeFileSync(path + '.lock', lockBytes, { flag: 'wx' })
+  expect(() => OfflineAssessorQueue.create(path)).toThrow('offline queue hold')
+  expect(readFileSync(path + '.lock')).toEqual(lockBytes)
+  expect(readFileSync(path)).toEqual(bytes)
+  await expect(new OfflineAssessorQueue(path).read()).rejects.toThrow('offline queue hold')
+  expect(await new OfflineAssessorQueue(path).apply(1, handoff())).toMatchObject({ reason: 'busy' })
+  expect(readFileSync(path + '.lock')).toEqual(lockBytes)
+  expect(readFileSync(path)).toEqual(bytes)
+})
+
+test.each(['open-EIO', 'write-EEXIST'])('create retains its lock on ambiguous %s failure', fault => {
+  const target = join(dir, 'ambiguous.jsonl'), originalOpen = fs.openSync
+  const spy = fault === 'open-EIO'
+    ? jest.spyOn(fs, 'openSync').mockImplementation(((name: fs.PathLike, flags: string, mode?: number) => {
+      if (name === target && flags === 'wx') throw Object.assign(new Error('synthetic open failure'), { code: 'EIO' })
+      return originalOpen(name, flags, mode)
+    }) as typeof fs.openSync)
+    : jest.spyOn(fs, 'writeSync').mockImplementation(() => {
+      throw Object.assign(new Error('synthetic write failure'), { code: 'EEXIST' })
+    })
+  try { expect(() => OfflineAssessorQueue.create(target)).toThrow('offline queue hold') }
+  finally { spy.mockRestore() }
+  expect(existsSync(target + '.lock')).toBe(true)
+})
+
 test('restart preserves revision, refuses stale writes and rejects duplicate enqueue without changing bytes', async () => {
   const first = new OfflineAssessorQueue(path)
   expect(await first.apply(0, enqueue(), review)).toMatchObject({ accepted: true, revision: 1 })

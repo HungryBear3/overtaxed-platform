@@ -52,7 +52,13 @@ export class OfflineAssessorQueue {
     try {
       lock = openSync(path + '.lock', 'wx', 0o600)
       fsyncSync(lock); syncDirectory(path)
-      out = openSync(path, 'wx', 0o600)
+      try { out = openSync(path, 'wx', 0o600) }
+      catch (error) {
+        // Only a definite exclusive-open collision leaves history untouched.
+        // Release our acquired lock; all ambiguous open/write faults stay held.
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') complete = true
+        throw error
+      }
       append(out, JSON.stringify(header) + '\n'); syncDirectory(path)
       complete = true
     } catch { throw hold() }
