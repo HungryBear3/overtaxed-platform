@@ -19,7 +19,7 @@ afterEach(async () => {
 })
 function worker(kind: string, revision: number) {
   const child = spawn(process.execPath, ['--max-old-space-size=128', '--import', 'tsx', resolve('test-support/queue-replay-worker.ts'), path, kind, String(revision)], {
-    cwd: process.cwd(), env: { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    cwd: process.cwd(), env: { NODE_ENV: 'test', PATH: process.env.PATH, TMPDIR: process.env.TMPDIR }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   })
   children.push(child)
   const messages: any[] = []
