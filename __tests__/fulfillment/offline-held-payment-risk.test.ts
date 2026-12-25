@@ -529,3 +529,401 @@ test("frozen input is deterministic, unmodified and read without a clock", () =>
   expect(run(input)).toEqual(first);
   expect(JSON.stringify(input)).toBe(before);
 });
+
+// Same-session evidence arriving under a different event ID.
+const OTHER_EVENT = "synthetic-event-b";
+const MIXED_EVENTS: [string, Row, string[]][] = [
+  [
+    "async payment failed",
+    {
+      eventType: "checkout.session.async_payment_failed",
+      payment_status: "unpaid",
+      status: "open",
+    },
+    ["events.eventType", "events.payment_status", "events.status"],
+  ],
+  [
+    "async payment failed with paid facts",
+    { eventType: "checkout.session.async_payment_failed" },
+    ["events.eventType"],
+  ],
+  [
+    "expired",
+    {
+      eventType: "checkout.session.expired",
+      payment_status: "unpaid",
+      status: "expired",
+    },
+    ["events.eventType", "events.payment_status", "events.status"],
+  ],
+  [
+    "async payment succeeded",
+    { eventType: "checkout.session.async_payment_succeeded" },
+    ["events.eventType"],
+  ],
+  [
+    "unknown type",
+    { eventType: "synthetic.unknown.type" },
+    ["events.eventType"],
+  ],
+  [
+    "completed but unpaid",
+    { payment_status: "unpaid" },
+    ["events.payment_status"],
+  ],
+  ["completed but open", { status: "open" }, ["events.status"]],
+  [
+    "case-variant type",
+    { eventType: "Checkout.Session.Completed" },
+    ["events.eventType"],
+  ],
+  [
+    "case-variant payment status",
+    { payment_status: "PAID" },
+    ["events.payment_status"],
+  ],
+  ["case-variant status", { status: "Complete" }, ["events.status"]],
+];
+
+test.each(MIXED_EVENTS)(
+  "same-session event under another ID is conflict: %s",
+  (_label, over, conflicting) => {
+    const other = event({ eventId: OTHER_EVENT, ...over });
+    for (const events of [
+      [event(), other],
+      [other, event()],
+    ]) {
+      const result = run({ ...fixture(), events });
+      expect(result.observationFindings.events).toEqual({
+        missing: [],
+        conflicting,
+      });
+      expect(result.signals.FIELD_CONFLICT).toBe(true);
+      expect(result.policy.tiers).toEqual(["T3"]);
+      expect(result.lateEvent).toBe("REPORTED");
+      expect(result.counts).toMatchObject({
+        distinctEventIds: 2,
+        distinctSessionIds: 1,
+        ordinaryRedeliveries: 0,
+        contradictoryEventIds: 0,
+      });
+    }
+  },
+);
+
+test("redeliveries are counted per event ID while the mixed facts conflict", () => {
+  const failed = {
+    eventId: OTHER_EVENT,
+    eventType: "checkout.session.async_payment_failed",
+    payment_status: "unpaid",
+  };
+  const result = run({
+    ...fixture(),
+    events: [event(), event(failed), event(), event(failed)],
+  });
+  expect(result.counts).toMatchObject({
+    eventObservations: 4,
+    distinctEventIds: 2,
+    ordinaryRedeliveries: 2,
+    unresolvedReplays: 0,
+    contradictoryEventIds: 0,
+  });
+  expect(result.signals.CONTRADICTORY_EVENT_REPLAY).toBe(false);
+  expect(result.observationFindings.events.conflicting).toEqual([
+    "events.eventType",
+    "events.payment_status",
+  ]);
+  expect(result.policy.tier).toBe("T3");
+});
+
+test("distinct event IDs with identical paid facts agree without duplicates", () => {
+  const result = run({
+    ...fixture(),
+    events: [
+      event(),
+      event({ eventId: OTHER_EVENT }),
+      event({ eventId: "synthetic-event-c" }),
+    ],
+  });
+  expect(Object.values(result.signals).every((value) => !value)).toBe(true);
+  expect(result.observationFindings.events).toEqual({
+    missing: [],
+    conflicting: [],
+  });
+  expect(result.counts).toMatchObject({
+    distinctEventIds: 3,
+    distinctSessionIds: 1,
+    ordinaryRedeliveries: 0,
+    contradictoryEventIds: 0,
+    independentlyReportedDistinctSettlements: 1,
+  });
+  expect(result.policy.tier).toBe("T5");
+});
+
+test("an isolated noncompleted event stays unknown and out of model", () => {
+  const result = run({
+    ...fixture(),
+    events: [
+      event({
+        eventId: OTHER_EVENT,
+        eventType: "checkout.session.expired",
+        payment_status: "unpaid",
+        status: "expired",
+      }),
+    ],
+  });
+  expect(result.lateEvent).toBe("UNKNOWN_OUT_OF_MODEL");
+  expect(result.signals.LATE_EVENT_UNKNOWN).toBe(true);
+  expect(result.signals.SNAPSHOT_EVENT_NOT_OBSERVED).toBe(true);
+  expect(result.policy.tier).toBe("T2");
+});
+
+test.each([
+  "charge.refunded",
+  "charge.refund.updated",
+  "refund.created",
+  "refund.updated",
+  "charge.dispute.created",
+  "charge.dispute.funds_withdrawn",
+  "charge.dispute.closed",
+  "transfer.reversed",
+])("observed %s is money risk without rewriting the root report", (eventType) => {
+  const reversed = event({ eventId: OTHER_EVENT, eventType });
+  for (const events of [
+    [event(), reversed],
+    [reversed, event()],
+    [event(), event({ eventId: null, eventType })],
+    [event({ eventType })],
+  ]) {
+    for (const reversal of ["NONE_REPORTED", "UNKNOWN"]) {
+      const result = run({ ...fixture(), events, reversal });
+      expect(result.policy).toMatchObject({ tier: "T1", label: "MONEY_RISK" });
+      expect(result.reversalReported).toBe(reversal);
+      expect(result.signals.REVERSAL_UNKNOWN).toBe(reversal === "UNKNOWN");
+      // T1 must come from the reversal observation, not from exposure.
+      expect(result.signals.POSSIBLE_DUPLICATE_EXPOSURE).toBe(false);
+      expect(result.signals.MULTIPLE_INDEPENDENT_SETTLEMENTS_REPORTED).toBe(
+        false,
+      );
+    }
+  }
+  const repeated = run({
+    ...fixture(),
+    events: [event(), reversed, { ...reversed }],
+  });
+  expect(repeated.policy.tier).toBe("T1");
+  expect(repeated.counts).toMatchObject({
+    distinctEventIds: 2,
+    ordinaryRedeliveries: 1,
+    contradictoryEventIds: 0,
+  });
+  const isolated = run({ ...fixture(), events: [reversed] });
+  expect(isolated.lateEvent).toBe("UNKNOWN_OUT_OF_MODEL");
+  expect(isolated.policy.tier).toBe("T1");
+});
+
+test("a case-variant reversal type is not normalized but still conflicts", () => {
+  const result = run({
+    ...fixture(),
+    events: [
+      event(),
+      event({ eventId: OTHER_EVENT, eventType: "Charge.Refunded" }),
+    ],
+  });
+  expect(result.observationFindings.events.conflicting).toEqual([
+    "events.eventType",
+  ]);
+  expect(result.policy.tier).not.toBe("T5");
+});
+
+// Independence needs one unambiguous usable source for each of these sections.
+const SOURCE_SECTIONS = ["settlements", "provider", "events"];
+type SourceChange = (rows: Row[], own: Row) => Row[];
+const replaceSource =
+  (source: unknown): SourceChange =>
+  (rows, own) =>
+    rows.map((row) => (row === own ? { ...row, source } : row));
+const addSource =
+  (source: unknown): SourceChange =>
+  (rows, own) => [...rows, { ...own, source }];
+const SOURCE_DEFECTS: [string, SourceChange][] = [
+  ["no section entry", (rows, own) => rows.filter((row) => row !== own)],
+  ["undefined source", replaceSource(undefined)],
+  ["null source", replaceSource(null)],
+  ["empty source", replaceSource("")],
+  ["blank source", replaceSource("   ")],
+  ["padded source", replaceSource(" padded ")],
+  ["numeric source", replaceSource(7)],
+  ["boolean source", replaceSource(false)],
+  ["object source", replaceSource({})],
+  ["array source", replaceSource([])],
+  ["conflicting second source", addSource("synthetic-source-other")],
+  [
+    "case-variant second source",
+    (rows, own) => [
+      ...rows,
+      { ...own, source: String(own.source).toUpperCase() },
+    ],
+  ],
+  [
+    "valid plus section-only entry",
+    (rows, own) => [...rows, { section: own.section }],
+  ],
+  ["valid plus null source", addSource(null)],
+  ["valid plus empty source", addSource("")],
+  ["valid plus padded source", addSource(" padded ")],
+  ["valid plus numeric source", addSource(7)],
+  [
+    "null source before valid",
+    (rows, own) => [{ ...own, source: null }, ...rows],
+  ],
+];
+const SOURCE_CASES = SOURCE_SECTIONS.flatMap((name) =>
+  SOURCE_DEFECTS.map(([label, change]): [string, string, SourceChange] => [
+    name,
+    label,
+    change,
+  ]),
+);
+const twoSettlements = () => [
+  settlement(),
+  settlement({ settlementId: "synthetic-settlement-b" }),
+];
+function expectNotIndependent(provenance: Row[]) {
+  const one = run({ ...fixture(), provenance });
+  expect(one.counts.independentlyReportedDistinctSettlements).toBe(0);
+  expect(one.signals.INDEPENDENT_SETTLEMENT_MISSING).toBe(true);
+  expect(one.policy.tier).not.toBe("T5");
+  const two = run({
+    ...fixture(),
+    provenance,
+    settlements: twoSettlements(),
+  });
+  expect(two.counts).toMatchObject({
+    settlementObservations: 2,
+    independentlyReportedDistinctSettlements: 0,
+  });
+  expect(two.signals).toMatchObject({
+    INDEPENDENT_SETTLEMENT_MISSING: true,
+    MULTIPLE_INDEPENDENT_SETTLEMENTS_REPORTED: false,
+    POSSIBLE_DUPLICATE_EXPOSURE: true,
+  });
+  expect(two.policy.tier).toBe("T1");
+  return one;
+}
+
+test.each(SOURCE_CASES)(
+  "%s provenance with %s cannot establish independence",
+  (name, _label, change) => {
+    const { provenance } = fixture();
+    const own = provenance[SECTIONS.indexOf(name)];
+    expectNotIndependent(change(provenance, own));
+  },
+);
+
+test("independence needs event and provider entries to compare against", () => {
+  for (const removed of [["provider", "events"], SOURCE_SECTIONS]) {
+    expectNotIndependent(
+      fixture().provenance.filter(
+        (row) => !removed.includes(String(row.section)),
+      ),
+    );
+  }
+});
+
+test.each([
+  ["provider", "events"],
+  ["events", "provider"],
+])("a settlement source shared with %s is not independent", (name, other) => {
+  const { provenance } = fixture();
+  provenance[SECTIONS.indexOf("settlements")].source =
+    provenance[SECTIONS.indexOf(name)].source;
+  for (const rows of [
+    provenance,
+    provenance.filter((row) => row.section !== other),
+  ]) {
+    const result = expectNotIndependent(rows);
+    expect(result.signals.SETTLEMENT_SOURCE_NOT_INDEPENDENT).toBe(true);
+  }
+});
+
+test("identical duplicate sources and a shared event source stay usable", () => {
+  const duplicated = fixture();
+  duplicated.provenance.push(
+    ...SOURCE_SECTIONS.map((name) => ({
+      ...duplicated.provenance[SECTIONS.indexOf(name)],
+    })),
+  );
+  const shared = fixture();
+  shared.provenance[SECTIONS.indexOf("events")].source =
+    shared.provenance[SECTIONS.indexOf("provider")].source;
+  for (const input of [duplicated, shared]) {
+    const result = run(input);
+    expect(result.counts.independentlyReportedDistinctSettlements).toBe(1);
+    expect(Object.values(result.signals).every((value) => !value)).toBe(true);
+    expect(result.policy.tier).toBe("T5");
+  }
+});
+
+test("source labels and buyer email are compared case-sensitively", () => {
+  const input = fixture();
+  input.provenance[SECTIONS.indexOf("settlements")].source = "Synthetic-Feed";
+  input.provenance[SECTIONS.indexOf("provider")].source = "synthetic-feed";
+  input.provenance[SECTIONS.indexOf("events")].source = "synthetic-FEED";
+  const usable = run(input);
+  expect(usable.counts.independentlyReportedDistinctSettlements).toBe(1);
+  expect(usable.signals.SETTLEMENT_SOURCE_NOT_INDEPENDENT).toBe(false);
+  expect(usable.policy.tier).toBe("T5");
+  const email = "Fiction@example.invalid";
+  input.settlements = [
+    settlement(),
+    settlement({ settlementId: "synthetic-settlement-b", email }),
+  ];
+  const mismatched = run(input);
+  expect(mismatched.counts.independentlyReportedDistinctSettlements).toBe(1);
+  expect(mismatched.observationFindings.settlements.conflicting).toEqual([
+    "settlements.email",
+  ]);
+  expect(mismatched.signals.POSSIBLE_DUPLICATE_EXPOSURE).toBe(true);
+});
+
+const SETTLEMENT_MISMATCHES: [string, Row, string[]][] = [
+  ["amount", { amountCents: 6800 }, ["settlements.amountCents"]],
+  ["currency", { currency: "eur" }, ["settlements.currency"]],
+  ["currency case", { currency: "USD" }, ["settlements.currency"]],
+  [
+    "amount and currency",
+    { amountCents: 6800, currency: "eur" },
+    ["settlements.amountCents", "settlements.currency"],
+  ],
+];
+
+test.each(SETTLEMENT_MISMATCHES)(
+  "a distinct settlement with mismatched %s is reported but conflicted",
+  (_label, over, conflicting) => {
+    const other = settlement({
+      settlementId: "synthetic-settlement-b",
+      ...over,
+    });
+    const two = run({ ...fixture(), settlements: [settlement(), other] });
+    // Counted as independently reported, never as matching the contract.
+    expect(two.counts).toMatchObject({
+      independentlyReportedDistinctSettlements: 2,
+      contradictorySettlementIds: 0,
+    });
+    expect(two.observationFindings.settlements).toEqual({
+      missing: [],
+      conflicting,
+    });
+    expect(two.signals).toMatchObject({
+      FIELD_CONFLICT: true,
+      POSSIBLE_DUPLICATE_EXPOSURE: true,
+    });
+    expect(two.policy.tiers).toEqual(["T1", "T3"]);
+    const alone = run({ ...fixture(), settlements: [other] });
+    expect(alone.observationFindings.settlements.conflicting).toEqual(
+      conflicting,
+    );
+    expect(alone.policy.tiers).toEqual(["T3"]);
+  },
+);

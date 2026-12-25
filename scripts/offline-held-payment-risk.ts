@@ -12,6 +12,10 @@
  * - The legacy verdict is returned unchanged. CONSISTENT there means supplied facts
  *   agree; it says nothing about the operational risk reported alongside it.
  * - Both holds are always preserved, whatever the evidence says.
+ * - A reversal-type event raises risk as an observation only. It never changes the
+ *   reported reversal state or claims a current one.
+ * - Settlement independence needs one unambiguous usable source for the settlements,
+ *   provider and events sections. Otherwise it is not assessed and none are counted.
  * - Output holds fixed labels, schema field names, booleans and counts only.
  *
  * "conflicting" covers disagreement, malformed values and unmet fixed expectations,
@@ -101,6 +105,11 @@ const EVENT_SHAPES = {
   currency: text,
   paymentIntent: text,
 };
+// Bounded families, matched exactly. Any other noncompleted type is only a conflict.
+const REVERSAL_EVENT =
+  /^(?:charge\.refunded|transfer\.reversed|(?:refund|charge\.refund|charge\.dispute)\.[a-z_]+)$/;
+const reversalEvent: Shape = (value) =>
+  typeof value === "string" && REVERSAL_EVENT.test(value);
 const SETTLEMENT_SHAPES = {
   settlementId: text,
   orderId: text,
@@ -339,6 +348,7 @@ const PROPOSED_TIERS = {
 } as const;
 const SIGNAL_TIER = {
   REVERSAL_REPORTED: "T1",
+  REVERSAL_EVENT_OBSERVED: "T1",
   BUYER_ABOUT_TO_RETRY: "T1",
   MULTIPLE_INDEPENDENT_SETTLEMENTS_REPORTED: "T1",
   POSSIBLE_DUPLICATE_EXPOSURE: "T1",
@@ -359,6 +369,7 @@ const SIGNAL_TIER = {
   FIELD_MISSING: "T4",
   PROVENANCE_MISSING: "T4",
   INDEPENDENT_SETTLEMENT_MISSING: "T4",
+  SETTLEMENT_INDEPENDENCE_NOT_ASSESSED: "T4",
   REVERSAL_UNKNOWN: "T4",
   BUYER_INTENT_UNKNOWN: "T4",
   UNRECOGNIZED_FIELDS_NOT_ASSESSED: "T4",
@@ -516,8 +527,22 @@ export function summarizeHeldPaymentRisk(input: HeldPaymentRiskInput) {
   const sharedSource = sourcesOf("settlements").some((source) =>
     eventSources.includes(source),
   );
-  // A contradicted ID or a source shared with event evidence is not a clean fact.
-  const reportedSettlements = sharedSource
+  // Every entry must carry the section's one source; bad entries are not skipped.
+  const hasUsableSource = (section: string) => {
+    const own = provenanceRows.filter((row) => row.section === section);
+    return (
+      own.length > 0 &&
+      own.every((row) => text(row.source)) &&
+      distinct(own.map((row) => row.source)) === 1
+    );
+  };
+  const sourcesAssessed = ["settlements", "provider", "events"].every(
+    (section) => hasUsableSource(section),
+  );
+  const independent = sourcesAssessed && !sharedSource;
+  // A contradicted ID or a source not known to be independent is not a clean fact.
+  // Counted rows are reported only; amount or currency mismatches stay conflicts.
+  const reportedSettlements = !independent
     ? 0
     : settlementGroups.filter(
         (group) =>
@@ -539,6 +564,9 @@ export function summarizeHeldPaymentRisk(input: HeldPaymentRiskInput) {
       {
         orderId: order.id,
         email: order.email,
+        eventType: "checkout.session.completed",
+        payment_status: "paid",
+        status: "complete",
         amount_total: order.settledAmountCents,
         currency: order.settledCurrency,
       },
@@ -637,6 +665,10 @@ export function summarizeHeldPaymentRisk(input: HeldPaymentRiskInput) {
   const signals: Record<Signal, boolean> = {
     REVERSAL_REPORTED:
       reversalState !== "UNKNOWN" && reversalState !== "NONE_REPORTED",
+    // Needs no event ID or correlation; the root reversal report is left as given.
+    REVERSAL_EVENT_OBSERVED: [...events, provider].some((row) =>
+      reversalEvent(row.eventType),
+    ),
     BUYER_ABOUT_TO_RETRY: buyerIntentState === "ABOUT_TO_RETRY",
     MULTIPLE_INDEPENDENT_SETTLEMENTS_REPORTED: reportedSettlements > 1,
     // Unidentified rows count as possibly separate; they never count as settlements.
@@ -662,6 +694,7 @@ export function summarizeHeldPaymentRisk(input: HeldPaymentRiskInput) {
       text(provider.eventId) &&
       !events.some((row) => row.eventId === provider.eventId),
     SETTLEMENT_SOURCE_NOT_INDEPENDENT: sharedSource,
+    SETTLEMENT_INDEPENDENCE_NOT_ASSESSED: !sourcesAssessed,
     MALFORMED_INPUT: counts.malformedInputs > 0,
     DIAGNOSTIC_DRIFT: !parity,
     FIELD_MISSING: findings.some((item) => item.missing.length > 0),
