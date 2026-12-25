@@ -12,6 +12,7 @@ import { openSync, closeSync, fsyncSync, writeSync, readFileSync, unlinkSync } f
 import { dirname } from 'node:path'
 import { z } from 'zod'
 import { assessService, type ServiceReview } from './assessor-service'
+import { annualInformation, isAnnualInformationOnly, resolveAnnualPilotReview } from './annual-pilot-boundary'
 
 const scopeSchema = z.object({
   pin:z.string().regex(/^\d{14}$/), ownerRef:z.string().min(1).refine(v=>v.trim()===v),
@@ -132,18 +133,36 @@ export class AnnualMonitor {
     }
     return {...decision,reserved}
   }
-  /** Fresh year-specific evidence must be resolved on EVERY call, never copied
-   * forward from last year's eligibility/window/authorization/payment. */
-  check(input:ServiceReview):Decision & {reserved:boolean} {
+  private decide(input:ServiceReview,reserve:boolean,context?:unknown):Decision & {reserved:boolean; information?:ReturnType<typeof annualInformation>} {
     const review=reviewSchema.parse(input)
-    return this.transaction(state=>this.evaluate(state,review,false))
+    const held = {action:'hold' as const,remind:false,reserved:false}
+    if(isAnnualInformationOnly(context)) return reserve ? held : {...held,information:annualInformation(review)}
+    // A unique local refusal leaves history unchanged via transaction's pure-error path.
+    // Storage errors are not converted into successful decisions or retry permission.
+    const refusal = new Error('annual-monitor pilot hold')
+    try {
+      return this.transaction(state=>{
+        const current=context===undefined ? review : resolveAnnualPilotReview(review,context)
+        if(!current) throw refusal
+        return this.evaluate(state,current,reserve)
+      })
+    } catch(error) {
+      if(error===refusal) return held
+      throw error
+    }
+  }
+  /** Fresh year-specific evidence must be resolved on EVERY call, never copied
+   * forward from last year's eligibility/window/authorization/payment.
+   * Pass an explicit pilot context for bounded 2026 operations. Omission retains
+   * the historical multi-year model, not pilot or production authority. */
+  check(input:ServiceReview,context?:unknown):Decision & {reserved:boolean; information?:ReturnType<typeof annualInformation>} {
+    return this.decide(input,false,context)
   }
   /** Durable offline reservation ONLY; not a transport instruction or approval.
    * An abandoned in-flight reservation suppresses retries forever until reviewed.
    * A future dispatcher must recheck consent/eligibility at its own send boundary. */
-  reserve(input:ServiceReview):Decision & {reserved:boolean} {
-    const review=reviewSchema.parse(input)
-    return this.transaction(state=>this.evaluate(state,review,true))
+  reserve(input:ServiceReview,context?:unknown):Decision & {reserved:boolean} {
+    return this.decide(input,true,context)
   }
   /** No retry/reset API. Unknown is terminal; sent requires a definite receipt. */
   recordOutcome(input:Scope,outcome:'sent'|'unknown'):void {
