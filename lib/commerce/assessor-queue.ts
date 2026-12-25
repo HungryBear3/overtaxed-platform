@@ -248,6 +248,9 @@ export type OperatorExceptionRow = {
   caseId: string; scope: QueueScope; paymentRef: string; consentRef: string | null;
   phase: QueueCase['phase'] | 'admission-refused'; hold: QueueCase['blocked']; receiptRef: string | null;
   admissionObservedAt: number | null; reasons: OperatorExceptionReason[]; nextInternalReview: string;
+  /** This view never grants retry authority. A signal only: it enforces nothing.
+   * `hold: null` means no ledger hold is recorded, not clearance to retry. */
+  retryAuthority: 'none';
 }
 
 /** Internal offline read-side only. Feed a successful versioned replay, never a
@@ -270,7 +273,7 @@ export function operatorExceptions(ledger: QueueLedger,
     if (reasons.length) rows.set(c.caseId, {
       caseId: c.caseId, scope: c.scope, paymentRef: c.paymentRef, consentRef: c.consentRef,
       phase: c.phase, hold: c.blocked, receiptRef: c.receiptRef, admissionObservedAt: null,
-      reasons, nextInternalReview,
+      reasons, nextInternalReview, retryAuthority: 'none',
     })
   }
   const seen = new Map<string, string>()
@@ -300,6 +303,7 @@ export function operatorExceptions(ledger: QueueLedger,
       caseId: observation.caseId, scope: evidence.scope, paymentRef: evidence.paymentRef,
       consentRef: null, phase: 'admission-refused', hold: null, receiptRef: null,
       admissionObservedAt: evidence.at, reasons: ['paid-admission-refused'], nextInternalReview,
+      retryAuthority: 'none',
     })
   }
   return freeze({
