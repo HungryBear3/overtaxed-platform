@@ -105,3 +105,115 @@ test('receipt without hold is not an exception and absence never establishes non
   expect(operatorExceptions((await queue.read()).ledger).rows).toEqual([])
   expect(operatorExceptions(createQueue()).limits).toContain('This list is not a complete paid-case inventory and absence establishes neither nonfiling nor finality.')
 })
+
+// retryAuthority states what this view grants. It does not enforce retry prevention.
+// It is asserted last so existing facts are established before the new field is read.
+const noRetryAuthority = { retryAuthority: 'none' }
+const phases = ['queued', 'handed-off', 'pending', 'unknown', 'receipted'] as const
+async function recorded(phase: typeof phases[number], hold?: 'reverse' | 'revoke') {
+  const queue = OfflineAssessorQueue.create(path)
+  const events: unknown[] = []
+  if (phase !== 'queued') events.push(handoff())
+  if (phase === 'pending' || phase === 'unknown') events.push({ ...base, type: 'outcome', at: at + 2000, outcome: phase })
+  if (phase === 'receipted') events.push({ ...base, type: 'receipt', at: at + 2000,
+    receipt: { ...base, checkedAt: at + 2000, issuedAt: at + 1500, verified: true, receiptRef: 'synthetic-receipt' } })
+  if (hold) events.push({ ...base, type: hold, at: at + 3000,
+    ...(hold === 'reverse' ? { paymentRef: 'synthetic-payment' } : { consentRef: 'synthetic-consent' }) })
+  expect(await queue.apply(0, enqueue(), review)).toMatchObject({ accepted: true, revision: 1 })
+  for (const [index, event] of events.entries()) {
+    expect(await queue.apply(index + 1, event)).toMatchObject({ accepted: true, revision: index + 2 })
+  }
+  return (await new OfflineAssessorQueue(path).read()).ledger
+}
+
+test('paid admission refusal carries no retry authority while hold stays truthfully null', () => {
+  const list = operatorExceptions(createQueue(), [{ caseId: base.caseId, evidence: refused() }])
+  expect(list.rows).toHaveLength(1)
+  expect(list.rows[0]).toMatchObject({ phase: 'admission-refused', reasons: ['paid-admission-refused'],
+    hold: null, consentRef: null, receiptRef: null, admissionObservedAt: at })
+  expect(list.rows[0]).toMatchObject(noRetryAuthority)
+})
+
+test.each(['queued', 'handed-off', 'pending', 'unknown'] as const)(
+  'unheld %s row carries no retry authority and invents no hold', async phase => {
+    const ledger = await recorded(phase)
+    const bytes = readFileSync(path)
+    const list = operatorExceptions(ledger)
+    expect(list.rows).toHaveLength(1)
+    expect(list.rows[0]).toMatchObject({ phase, hold: null, receiptRef: null, admissionObservedAt: null,
+      reasons: [phase === 'queued' ? 'queued-review-required' : 'handoff-outcome-unconfirmed'] })
+    expect(readFileSync(path)).toEqual(bytes)
+    expect(list.rows[0]).toMatchObject(noRetryAuthority)
+  })
+
+test.each(phases.flatMap(phase => (['reverse', 'revoke'] as const).map(hold => [phase, hold] as const)))(
+  '%s row with permanent %s hold keeps its recorded facts and carries no retry authority', async (phase, hold) => {
+    const ledger = await recorded(phase, hold)
+    const bytes = readFileSync(path)
+    const list = operatorExceptions(ledger)
+    const holdReason = hold === 'reverse' ? 'payment-reversal-hold' : 'authorization-revocation-hold'
+    const phaseReasons = phase === 'receipted' ? [] : [phase === 'queued' ? 'queued-review-required' : 'handoff-outcome-unconfirmed']
+    expect(list.rows).toHaveLength(1)
+    expect(list.rows[0]).toMatchObject({ phase, hold: hold === 'reverse' ? 'reversed' : 'revoked',
+      receiptRef: phase === 'receipted' ? 'synthetic-receipt' : null, reasons: [...phaseReasons, holdReason] })
+    expect(readFileSync(path)).toEqual(bytes)
+    expect(list.rows[0]).toMatchObject(noRetryAuthority)
+  })
+
+test('fresh valid enqueue supersedes a historical refusal without the view granting retry authority', async () => {
+  const queue = OfflineAssessorQueue.create(path)
+  const closed = enqueue(), rechecked = handoff()
+  if (closed.type !== 'enqueue' || rechecked.type !== 'handoff') throw Error('fixture')
+  closed.evidence.window.status = 'closed'
+  expect(await queue.apply(0, closed, review)).toEqual({ accepted: false, reason: 'ineligible', revision: 0 })
+  const observations = [{ caseId: base.caseId, evidence: refused() }]
+  const before = operatorExceptions((await queue.read()).ledger, observations)
+  expect(before.rows.map(r => [r.phase, r.reasons])).toEqual([['admission-refused', ['paid-admission-refused']]])
+
+  // Existing admission behavior is unchanged: only newly checked, valid evidence is admitted.
+  const fresh = { ...enqueue(), at: rechecked.at, evidence: rechecked.evidence }
+  expect(await queue.apply(0, fresh, review)).toEqual({ accepted: true, reason: null, revision: 1 })
+  const bytes = readFileSync(path)
+  const after = operatorExceptions((await new OfflineAssessorQueue(path).read()).ledger, observations)
+  expect(after.rows).toHaveLength(1)
+  expect(after.rows[0]).toMatchObject({ phase: 'queued', reasons: ['queued-review-required'], hold: null,
+    consentRef: 'synthetic-consent', admissionObservedAt: null })
+  expect(await queue.apply(1, fresh, review)).toEqual({ accepted: false, reason: 'duplicate', revision: 1 })
+  expect(readFileSync(path)).toEqual(bytes)
+  expect(before.rows[0]).toMatchObject(noRetryAuthority)
+  expect(after.rows[0]).toMatchObject(noRetryAuthority)
+})
+
+test('duplicate snapshots collapse into frozen detached rows and leave inputs and journal unchanged', async () => {
+  const ledger = await recorded('queued')
+  const evidence = JSON.parse(JSON.stringify(refused()).replaceAll('synthetic-case', 'other-case').replaceAll('14000000000000', '16000000000000').replaceAll('synthetic-payment', 'other-payment'))
+  const observations = [{ caseId: 'other-case', evidence }, { caseId: 'other-case', evidence: structuredClone(evidence) }]
+  const bytes = readFileSync(path)
+  const inputs = JSON.stringify({ ledger, observations })
+  const list = operatorExceptions(ledger, observations)
+  expect(list.rows.map(r => r.caseId)).toEqual(['other-case', 'synthetic-case'])
+  expect(JSON.stringify({ ledger, observations })).toBe(inputs)
+  expect(readFileSync(path)).toEqual(bytes)
+  for (const input of [observations, observations[0], evidence, evidence.scope, evidence.payment, evidence.admission]) {
+    expect(Object.isFrozen(input)).toBe(false)
+  }
+  for (const output of [list, list.rows, list.limits, ...list.rows.flatMap(r => [r, r.scope, r.reasons])]) {
+    expect(Object.isFrozen(output)).toBe(true)
+  }
+  const projected = JSON.stringify(list)
+  evidence.scope.ownerRef = 'changed-after-projection'
+  evidence.paymentRef = 'changed-after-projection'
+  expect(JSON.stringify(list)).toBe(projected)
+  for (const row of list.rows) {
+    expect(Reflect.set(row, 'retryAuthority', 'granted')).toBe(false)
+    expect(row).toMatchObject(noRetryAuthority)
+  }
+})
+
+test('control: a receipted case stays absent despite an old refusal, and reversed evidence still fails visibly', async () => {
+  const ledger = await recorded('receipted')
+  const evidence = refused()
+  expect(operatorExceptions(ledger, [{ caseId: base.caseId, evidence }]).rows).toEqual([])
+  expect(() => operatorExceptions(createQueue(), [{ caseId: base.caseId,
+    evidence: { ...evidence, payment: { ...evidence.payment, status: 'reversed' } } }])).toThrow('operator exception evidence hold')
+})

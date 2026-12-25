@@ -1,0 +1,292 @@
+{
+  "kind": "OFFLINE_HELD_PAYMENT_HANDOFF",
+  "packetStatus": "UNBOUND_ADVISORY_PACKET",
+  "orderHold": "PRESERVE",
+  "reservationHold": "PRESERVE",
+  "releaseAllowed": false,
+  "actions": [],
+  "buyerStatus": "UNRESOLVED",
+  "ownership": "UNASSIGNED",
+  "transfer": "NOT_ESTABLISHED",
+  "operatingClock": "NOT_AUTHORIZED",
+  "remedyAuthority": "NOT_AUTHORIZED",
+  "timeBasis": "CALLER_SUPPLIED_ADVISORY_COMPARISON_ONLY",
+  "legacyBlockers": [
+    "DURABLE_SESSION_BINDING_ABSENT",
+    "ATTEMPT_OUTCOME_UNRESOLVED",
+    "SEPARATELY_AUTHORIZED_RECONCILIATION_REQUIRED"
+  ],
+  "advisory": {
+    "mode": "OFFLINE_ADVISORY_ONLY",
+    "orderHold": "PRESERVE",
+    "reservationHold": "PRESERVE",
+    "releaseAllowed": false,
+    "actions": [],
+    "buyerStatus": "UNRESOLVED",
+    "evidenceBasis": "REPORTED_NOT_AUTHENTICATED",
+    "legacyEvidence": {
+      "evidence": "CONFLICTING",
+      "checklist": [
+        {
+          "category": "HELD_SOURCE_STATE",
+          "evidence": "CONSISTENT"
+        },
+        {
+          "category": "UNRESOLVED_ATTEMPT",
+          "evidence": "CONSISTENT"
+        },
+        {
+          "category": "DURABLE_IDENTITY",
+          "evidence": "CONSISTENT"
+        },
+        {
+          "category": "LATE_EVENT_CORRELATION",
+          "evidence": "CONSISTENT"
+        },
+        {
+          "category": "SETTLEMENT",
+          "evidence": "CONFLICTING"
+        },
+        {
+          "category": "PRICE_PRODUCT",
+          "evidence": "CONSISTENT"
+        },
+        {
+          "category": "PURCHASE_WINDOW_REVIEW",
+          "evidence": "CONSISTENT"
+        },
+        {
+          "category": "ACKNOWLEDGMENT_REVIEW",
+          "evidence": "MISSING"
+        },
+        {
+          "category": "APPLICABLE_NOTICE_REVIEW",
+          "evidence": "CONSISTENT"
+        },
+        {
+          "category": "REVERSAL_REVIEW",
+          "evidence": "CONSISTENT"
+        },
+        {
+          "category": "ATTEMPT_CONTRACT_REVIEW",
+          "evidence": "CONSISTENT"
+        }
+      ]
+    },
+    "fieldFindings": [
+      {
+        "category": "HELD_SOURCE_STATE",
+        "missing": [],
+        "conflicting": []
+      },
+      {
+        "category": "UNRESOLVED_ATTEMPT",
+        "missing": [],
+        "conflicting": []
+      },
+      {
+        "category": "DURABLE_IDENTITY",
+        "missing": [],
+        "conflicting": []
+      },
+      {
+        "category": "LATE_EVENT_CORRELATION",
+        "missing": [],
+        "conflicting": []
+      },
+      {
+        "category": "SETTLEMENT",
+        "missing": [
+          "provider.paymentIntent"
+        ],
+        "conflicting": [
+          "provider.amount_total"
+        ]
+      },
+      {
+        "category": "PRICE_PRODUCT",
+        "missing": [],
+        "conflicting": []
+      },
+      {
+        "category": "PURCHASE_WINDOW_REVIEW",
+        "missing": [],
+        "conflicting": []
+      },
+      {
+        "category": "ACKNOWLEDGMENT_REVIEW",
+        "missing": [
+          "review.acknowledgment"
+        ],
+        "conflicting": []
+      },
+      {
+        "category": "APPLICABLE_NOTICE_REVIEW",
+        "missing": [],
+        "conflicting": []
+      },
+      {
+        "category": "REVERSAL_REVIEW",
+        "missing": [],
+        "conflicting": []
+      },
+      {
+        "category": "ATTEMPT_CONTRACT_REVIEW",
+        "missing": [],
+        "conflicting": []
+      }
+    ],
+    "observationFindings": {
+      "events": {
+        "missing": [],
+        "conflicting": [
+          "events.amount_total"
+        ]
+      },
+      "settlements": {
+        "missing": [],
+        "conflicting": []
+      }
+    },
+    "provenance": [
+      {
+        "section": "order",
+        "missing": [],
+        "invalid": [],
+        "conflicting": [],
+        "stale": true,
+        "future": false,
+        "ageAssessed": true
+      },
+      {
+        "section": "reservation",
+        "missing": [
+          "source",
+          "readAt",
+          "supplierRole"
+        ],
+        "invalid": [],
+        "conflicting": [],
+        "stale": false,
+        "future": false,
+        "ageAssessed": false
+      },
+      {
+        "section": "attempt",
+        "missing": [],
+        "invalid": [
+          "supplierRole"
+        ],
+        "conflicting": [],
+        "stale": false,
+        "future": false,
+        "ageAssessed": true
+      },
+      {
+        "section": "provider",
+        "missing": [],
+        "invalid": [],
+        "conflicting": [
+          "source"
+        ],
+        "stale": false,
+        "future": false,
+        "ageAssessed": true
+      },
+      {
+        "section": "events",
+        "missing": [],
+        "invalid": [],
+        "conflicting": [],
+        "stale": false,
+        "future": true,
+        "ageAssessed": true
+      },
+      {
+        "section": "settlements",
+        "missing": [],
+        "invalid": [],
+        "conflicting": [],
+        "stale": false,
+        "future": false,
+        "ageAssessed": true
+      },
+      {
+        "section": "reversal",
+        "missing": [],
+        "invalid": [],
+        "conflicting": [],
+        "stale": false,
+        "future": false,
+        "ageAssessed": true
+      },
+      {
+        "section": "review",
+        "missing": [],
+        "invalid": [],
+        "conflicting": [],
+        "stale": false,
+        "future": false,
+        "ageAssessed": true
+      }
+    ],
+    "lateEvent": "REPORTED",
+    "reversalReported": "DISPUTE_OPEN",
+    "buyerIntentReported": "ABOUT_TO_RETRY",
+    "counts": {
+      "eventObservations": 1,
+      "eventsWithoutEventId": 0,
+      "distinctEventIds": 1,
+      "ordinaryRedeliveries": 0,
+      "unresolvedReplays": 0,
+      "contradictoryEventIds": 1,
+      "distinctSessionIds": 1,
+      "eventsWithoutSessionId": 0,
+      "settlementObservations": 1,
+      "settlementsWithoutId": 0,
+      "contradictorySettlementIds": 0,
+      "independentlyReportedDistinctSettlements": 0,
+      "unrecognizedFields": 0,
+      "malformedInputs": 0
+    },
+    "signals": {
+      "REVERSAL_REPORTED": true,
+      "REVERSAL_EVENT_OBSERVED": false,
+      "BUYER_ABOUT_TO_RETRY": true,
+      "MULTIPLE_INDEPENDENT_SETTLEMENTS_REPORTED": false,
+      "POSSIBLE_DUPLICATE_EXPOSURE": false,
+      "LATE_EVENT_UNKNOWN": false,
+      "EVIDENCE_STALE": true,
+      "EVIDENCE_READ_IN_FUTURE": true,
+      "TIME_POLICY_INVALID": false,
+      "READ_TIME_NOT_ASSESSED": true,
+      "FIELD_CONFLICT": true,
+      "PROVENANCE_CONFLICT": true,
+      "PROVENANCE_INVALID": true,
+      "CONTRADICTORY_EVENT_REPLAY": true,
+      "CONTRADICTORY_SETTLEMENT_REPORT": false,
+      "SNAPSHOT_EVENT_NOT_OBSERVED": false,
+      "SETTLEMENT_SOURCE_NOT_INDEPENDENT": false,
+      "SETTLEMENT_INDEPENDENCE_NOT_ASSESSED": true,
+      "MALFORMED_INPUT": false,
+      "DIAGNOSTIC_DRIFT": false,
+      "FIELD_MISSING": true,
+      "PROVENANCE_MISSING": true,
+      "INDEPENDENT_SETTLEMENT_MISSING": true,
+      "REVERSAL_UNKNOWN": false,
+      "BUYER_INTENT_UNKNOWN": false,
+      "UNRECOGNIZED_FIELDS_NOT_ASSESSED": false
+    },
+    "policy": {
+      "status": "PROPOSED_ADVISORY_ONLY",
+      "tier": "T1",
+      "label": "MONEY_RISK",
+      "tiers": [
+        "T1",
+        "T2",
+        "T3",
+        "T4"
+      ]
+    }
+  }
+}
